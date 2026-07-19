@@ -1,0 +1,22 @@
+services:
+  beacon:
+    image: beacon:local
+    build:
+      context: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BEACON_HOST: 0.0.0.0
+      BEACON_PORT: 9099
+      BEACON_DB_PATH: /app/data/beacon.db
+      BEACON_DEBUG_DIR: /app/data/beacon-debug
+    ports:
+      - "127.0.0.1:${BEACON_PORT:-9099}:9099"
+    volumes:
+      - beacon_data:/app/data
+
+volumes:
+  beacon_data:
+    name: beacon_data
+    external: true

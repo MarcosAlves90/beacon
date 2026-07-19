@@ -1,0 +1,43 @@
+name: Beacon CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build dashboard stylesheet
+        run: npm ci && npm run build:css
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements/test.txt
+
+      - name: Compile Python sources
+        run: python -m compileall -q src tests
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Prepare Compose configuration
+        run: cp .env.example .env
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build container image
+        run: docker compose build

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Beacon dashboard</title>
+    <link rel="stylesheet" href="/dashboard/static/styles.css" />
+  </head>
+  <body class="min-h-screen bg-slate-950 text-slate-100">
+    <main class="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+      <header class="mb-8 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p class="mb-2 text-sm font-semibold uppercase tracking-[0.25em] text-cyan-400">Beacon</p>
+          <h1 class="text-3xl font-bold tracking-tight sm:text-4xl">Request dashboard</h1>
+          <p class="mt-2 text-sm text-slate-400">Live local metrics, updated without full-page refreshes.</p>
+        </div>
+        <div class="text-right text-xs text-slate-500">
+          <p id="connection-status" class="font-medium text-cyan-400">Connecting…</p>
+          <p id="updated-at">Waiting for data</p>
+        </div>
+      </header>
+
+      <section id="stats" class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-live="polite"></section>
+
+      <section id="charts" class="mt-8 grid gap-4 lg:grid-cols-3" aria-label="Call charts"></section>
+
+      <section class="mt-8 rounded-2xl border border-slate-800 bg-slate-900/80 shadow-2xl shadow-cyan-950/10">
+        <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 p-5">
+          <div>
+            <h2 class="text-lg font-semibold">Calls</h2>
+            <p class="text-sm text-slate-400">The latest requests recorded by Beacon.</p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button class="tab rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950" data-view="recent">Recent</button>
+            <button class="tab rounded-lg px-3 py-2 text-sm font-semibold text-slate-400 hover:bg-slate-800 hover:text-white" data-view="errors">Errors</button>
+            <label class="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-400">
+              <span aria-hidden="true">⌕</span>
+              <input id="filter" class="w-40 bg-transparent text-slate-100 outline-none placeholder:text-slate-600" placeholder="Filter endpoint/model" />
+            </label>
+          </div>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full min-w-[760px] text-left text-sm">
+            <thead class="bg-slate-950/60 text-xs uppercase tracking-wider text-slate-500">
+              <tr><th class="px-5 py-3">Timestamp</th><th class="px-5 py-3">Endpoint</th><th class="px-5 py-3">Model</th><th class="px-5 py-3 text-right">Tokens</th><th class="px-5 py-3 text-right">Duration</th><th class="px-5 py-3 text-right">HTTP</th></tr>
+            </thead>
+            <tbody id="calls" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+    <script src="/dashboard/static/app.js" defer></script>
+  </body>
+</html>

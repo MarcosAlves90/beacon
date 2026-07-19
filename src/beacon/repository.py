@@ -1,0 +1,212 @@
+"""Repository layer — all SQLite access lives here."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+DB_PATH = Path.cwd() / "beacon.db"
+
+
+def _configured_db_path() -> Path:
+    configured = os.getenv("BEACON_DB_PATH", "").strip()
+    return Path(configured).expanduser() if configured else DB_PATH
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS calls (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT    NOT NULL,
+    endpoint    TEXT    NOT NULL,
+    model       TEXT,
+    input_tok   INTEGER DEFAULT 0,
+    output_tok  INTEGER DEFAULT 0,
+    duration_ms INTEGER NOT NULL,
+    status      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_calls_ts ON calls(ts);
+CREATE INDEX IF NOT EXISTS idx_calls_endpoint ON calls(endpoint);
+CREATE INDEX IF NOT EXISTS idx_calls_model ON calls(model);
+CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);
+"""
+
+
+def init() -> None:
+    with _conn() as conn:
+        conn.executescript(SCHEMA)
+
+
+@contextmanager
+def _conn():
+    path = _configured_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def insert_call(
+    ts: str,
+    endpoint: str,
+    model: str | None,
+    input_tok: int,
+    output_tok: int,
+    duration_ms: int,
+    status: int,
+) -> None:
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO calls
+               (ts, endpoint, model, input_tok, output_tok, duration_ms, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (ts, endpoint, model, input_tok, output_tok, duration_ms, status),
+        )
+
+
+def query_stats_alltime() -> sqlite3.Row:
+    with _conn() as conn:
+        return conn.execute(
+            """SELECT
+                COUNT(*)                                        AS total,
+                SUM(input_tok)                                  AS total_in,
+                SUM(output_tok)                                 AS total_out,
+                AVG(duration_ms)                                AS avg_ms,
+                SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
+               FROM calls"""
+        ).fetchone()
+
+
+def query_stats_today(today_prefix: str) -> sqlite3.Row:
+    """today_prefix e.g. '2026-06-28'"""
+    with _conn() as conn:
+        return conn.execute(
+            """SELECT
+                COUNT(*)                                        AS total,
+                SUM(input_tok)                                  AS total_in,
+                SUM(output_tok)                                 AS total_out,
+                AVG(duration_ms)                                AS avg_ms,
+                SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
+               FROM calls
+               WHERE ts >= ?""",
+            (today_prefix + "T00:00:00",),
+        ).fetchone()
+
+
+def query_billable_count_today(today_prefix: str) -> int:
+    """Count today's non-404 calls used by the daily limit and progress bar."""
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM calls WHERE ts >= ? AND status != 404",
+            (today_prefix + "T00:00:00",),
+        ).fetchone()
+        return row["cnt"] or 0
+
+
+def query_stats_month(month_prefix: str) -> sqlite3.Row:
+    """month_prefix e.g. '2026-07'"""
+    with _conn() as conn:
+        return conn.execute(
+            """SELECT
+                COUNT(*)                                        AS total,
+                SUM(input_tok)                                  AS total_in,
+                SUM(output_tok)                                 AS total_out,
+                AVG(duration_ms)                                AS avg_ms,
+                SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
+               FROM calls
+               WHERE ts >= ?""",
+            (month_prefix + "-01T00:00:00",),
+        ).fetchone()
+
+
+def query_calls_recent(limit: int = 25) -> list[sqlite3.Row]:
+    with _conn() as conn:
+        return conn.execute(
+            """SELECT ts, endpoint, model, input_tok, output_tok, duration_ms, status
+               FROM calls
+               ORDER BY ts DESC
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+
+
+def query_report(
+    date_from: str | None,
+    date_to: str | None,
+    endpoint: str | None = None,
+    model: str | None = None,
+    status: int | None = None,
+) -> list[sqlite3.Row]:
+    where, params = _build_where(
+        date_from=date_from,
+        date_to=date_to,
+        endpoint=endpoint,
+        model=model,
+        status=status,
+    )
+    with _conn() as conn:
+        return conn.execute(
+            f"""SELECT
+                    COUNT(*)            AS total,
+                    SUM(input_tok)      AS total_in,
+                    SUM(output_tok)     AS total_out,
+                    AVG(duration_ms)    AS avg_ms,
+                    SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
+                FROM calls {where}""",
+            params,
+        ).fetchall()
+
+
+def query_calls(
+    date_from: str | None,
+    date_to: str | None,
+    endpoint: str | None = None,
+    model: str | None = None,
+    status: int | None = None,
+) -> list[sqlite3.Row]:
+    where, params = _build_where(
+        date_from=date_from,
+        date_to=date_to,
+        endpoint=endpoint,
+        model=model,
+        status=status,
+    )
+    with _conn() as conn:
+        return conn.execute(
+            f"SELECT ts, endpoint, model, input_tok, output_tok, duration_ms, status FROM calls {where} ORDER BY ts DESC LIMIT 50",
+            params,
+        ).fetchall()
+
+
+def _build_where(
+    *,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    endpoint: str | None = None,
+    model: str | None = None,
+    status: int | None = None,
+) -> tuple[str, list]:
+    clauses = []
+    params: list = []
+    if date_from:
+        clauses.append("ts >= ?")
+        params.append(date_from)
+    if date_to:
+        clauses.append("ts <= ?")
+        params.append(date_to + "T23:59:59")
+    if endpoint:
+        clauses.append("endpoint = ?")
+        params.append(endpoint)
+    if model:
+        clauses.append("model = ?")
+        params.append(model)
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where, params
