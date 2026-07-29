@@ -7,9 +7,16 @@ All notable changes to Beacon are documented here. The format follows [Keep a Ch
 ### Added
 
 - Added a local Tailwind CSS web dashboard with incremental JSON polling.
+- Added a traffic-light emoji favicon to the web dashboard.
+- Added persisted non-secret runtime configuration through the dashboard and
+  `/dashboard/api/config`, including configuration history.
+- Added monthly successful-call budgets, configurable counted HTTP status
+  codes, budget consistency reporting, and daily-limit suggestions.
 
 ### Changed
 
+- Dashboard usage metrics and daily/monthly limits now count successful calls
+  matching the configured status-code rule; the default rule is HTTP 2xx.
 - Namespaced forwarded API traffic under `/beacon/` so unrelated browser paths
   and alternate upstream API prefixes are not mistaken for Beacon calls.
 - Replaced the terminal Rich dashboard in local and Docker usage with the web UI.

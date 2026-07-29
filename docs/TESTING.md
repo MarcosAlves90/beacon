@@ -5,7 +5,7 @@
 ```
       /\
      /  \       integration (`tests/integration/test_server.py`) — HTTP handler,
-    /----\      dashboard routes, blocking limit, 404 exclusion, and forwarding
+    /----\      dashboard routes, runtime configuration, budgets, and forwarding
    /      \     unit (`tests/unit/test_repository.py`, `tests/unit/test_dashboard.py`)
   /--------\    — SQLite logic and safe dashboard serialization
 ```
@@ -44,6 +44,9 @@ Test dependencies are declared in `requirements/test.txt`.
 # Rebuild the checked-in dashboard stylesheet
 npm ci
 npm run build:css
+
+# CI-equivalent local gate: tests plus the checked-in CSS build
+npm run verify
 ```
 
 Expected runtime is under one second for the full suite in a warm environment. Integration tests require permission to bind a local test socket.
@@ -57,10 +60,10 @@ Tests `repository.query_billable_count_today` using a temporary SQLite database.
 Covered cases:
 
 - Empty database returns zero.
-- 200 and 201 responses are counted.
-- 404 responses are excluded.
-- Other 4xx and 5xx responses are counted.
+- 200 and 201 responses are counted by the default 2xx rule.
+- 404 and other non-2xx responses are excluded by default.
 - Calls from the previous day are excluded.
+- Configured status-code predicates select which calls count toward usage.
 - `BEACON_DB_PATH` selects a writable database path.
 - Dashboard call serialization is explicitly allowlisted.
 
@@ -77,6 +80,9 @@ Covered cases:
 - Generic SSE usage extraction.
 - Generic client headers and multiple configured upstream URLs.
 - Web dashboard HTML and JSON routes with view/filter handling.
+- Runtime configuration read/update, validation, persistence, and history.
+- Monthly budget status, daily-limit consistency, and suggestion behavior.
+- Static dashboard assets, including the emoji favicon.
 - Dashboard responses do not contain bearer-token data.
 
 ## Docker validation

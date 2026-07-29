@@ -131,6 +131,7 @@ class TestDashboard:
         assert 'id="settings-modal"' in html
         assert '<details id="config-panel">' not in html
         assert 'aria-labelledby="settings-modal-title"' in html
+        assert 'rel="icon" href="/dashboard/static/favicon.svg"' in html
         assert "Suggest daily limit" in html
         assert 'class="field sm:col-span-2 lg:col-span-3"><span>Counted HTTP status codes' in html
         assert 'class="toggle sm:col-span-1 lg:col-span-1"><input id="limit-blocking"' in html
@@ -140,6 +141,11 @@ class TestDashboard:
         script = await client.get("/dashboard/static/app.js")
         assert script.status == 200
         script_text = await script.text()
+
+        favicon = await client.get("/dashboard/static/favicon.svg")
+        assert favicon.status == 200
+        assert favicon.content_type == "image/svg+xml"
+        assert "🚦" in await favicon.text()
         assert "<title>" in script_text
         assert "aria-label=" in script_text
         assert "showModal()" in script_text

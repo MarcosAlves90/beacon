@@ -12,6 +12,7 @@ Beacon is a local agentic API bridge. It forwards compatible HTTP and SSE reques
 
 - Explicit `/beacon/` routing for compatible API paths, including streaming responses.
 - Local Tailwind CSS dashboard with incremental JSON polling.
+- Dashboard includes a traffic-light emoji favicon.
 - Summary metrics, recent calls, error filtering, model/endpoint search, and daily call-limit visibility.
 - SQLite persistence with explicit export/import helpers.
 - Headless `--no-ui` mode for JSON logs.
@@ -69,7 +70,9 @@ The web dashboard uses these local routes:
 | `GET` | `/` | Dashboard HTML |
 | `GET` | `/dashboard` | Dashboard HTML alias |
 | `GET` | `/dashboard/api` | Metrics and recent calls JSON |
-| `GET` | `/dashboard/static/*` | Bundled UI assets |
+| `GET` | `/dashboard/api/config` | Current non-secret runtime settings, budget status, and configuration history |
+| `PUT` | `/dashboard/api/config` | Persist and apply non-secret runtime setting overrides |
+| `GET` | `/dashboard/static/*` | Bundled UI assets, including CSS, JavaScript, and the traffic-light emoji favicon |
 | `*` | `/beacon/*` | Forwarded upstream-compatible API traffic |
 
 Dashboard filters are passed as `view=recent|errors` and optional `q`, which matches endpoint and model values.
@@ -112,6 +115,15 @@ current monthly usage separately. Monthly suggestions use the full monthly
 budget divided by calendar days; saved configuration changes are retained as
 timestamped history so prior limits are not mistaken for current values.
 
+The configuration endpoint accepts the non-secret keys `upstream_url`,
+`read_timeout`, `refresh_interval`, `daily_call_limit`,
+`monthly_call_limit`, `daily_call_limit_blocking`, `debug`, `debug_dir`, and
+`counted_status_codes`. Values are persisted in SQLite and applied to the
+running process without a restart; unknown or malformed updates return HTTP
+400. `counted_status_codes` accepts comma-separated HTTP codes from 100 through
+599. `GET /dashboard/api/config?suggest=true` includes the calculated daily
+suggestion. The endpoint never returns the bearer token.
+
 ## Development
 
 Install test dependencies and run the complete suite:
@@ -126,6 +138,13 @@ Build the checked-in Tailwind stylesheet:
 ```bash
 npm ci
 npm run build:css
+```
+
+Run the complete local verification gate, including tests and the stylesheet
+build, with:
+
+```bash
+npm run verify
 ```
 
 The CI workflow also compiles Python sources, validates Docker Compose, and builds the container image. See [docs/TESTING.md](docs/TESTING.md) for the test pyramid and validation details.
@@ -143,7 +162,7 @@ Exports contain sensitive call metadata and must be handled accordingly.
 
 ## Security
 
-Beacon is designed for trusted local use. Do not expose its port without authentication; see the [threat model](docs/security/THREAT_MODEL.md).
+Beacon is designed for trusted local use. Do not expose its port without authentication.
 
 The bearer token is forwarded only to `BEACON_UPSTREAM_URL`; it is never written to SQLite, stdout, error messages, or dashboard JSON.
 
