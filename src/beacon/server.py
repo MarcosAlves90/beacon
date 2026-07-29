@@ -15,8 +15,8 @@ import json
 import os
 import time
 import uuid
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -27,8 +27,6 @@ from dotenv import load_dotenv
 from . import repository
 
 load_dotenv()
-
-_DEBUG_DIR = Path(os.getenv("BEACON_DEBUG_DIR", Path.cwd() / "beacon-debug"))
 _HOP_BY_HOP = {
     "host",
     "content-length",
@@ -51,10 +49,137 @@ class Settings:
     daily_call_limit: int | None
     daily_call_limit_blocking: bool
     refresh_interval: float
+    read_timeout: float = 600.0
+    debug_dir: Path = Path.cwd() / "beacon-debug"
+
+
+_RUNTIME_CONFIG_KEYS = frozenset(
+    {
+        "upstream_url",
+        "read_timeout",
+        "refresh_interval",
+        "daily_call_limit",
+        "daily_call_limit_blocking",
+        "debug",
+        "debug_dir",
+    }
+)
 
 
 def _bool_env(name: str) -> bool:
     return os.getenv(name, "").lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_positive_float(raw: str, name: str, fallback: float) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return value if value > 0 else fallback
+
+
+def _parse_limit(raw: str | None, fallback: int | None) -> int | None:
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return value if value > 0 else fallback
+
+
+def _parse_bool(raw: str | None, fallback: bool) -> bool:
+    if raw is None:
+        return fallback
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return fallback
+
+
+def _valid_upstream_url(value: str) -> bool:
+    parsed = urlsplit(value)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _apply_runtime_overrides(settings: Settings, overrides: dict[str, str]) -> Settings:
+    upstream = overrides.get("upstream_url", settings.upstream_url)
+    if not _valid_upstream_url(upstream or ""):
+        upstream = settings.upstream_url
+    return replace(
+        settings,
+        upstream_url=upstream,
+        read_timeout=_parse_positive_float(
+            overrides.get("read_timeout"), "BEACON_READ_TIMEOUT", settings.read_timeout
+        ),
+        refresh_interval=_parse_positive_float(
+            overrides.get("refresh_interval"),
+            "BEACON_UI_REFRESH_INTERVAL",
+            settings.refresh_interval,
+        ),
+        daily_call_limit=_parse_limit(
+            overrides.get("daily_call_limit"), settings.daily_call_limit
+        ),
+        daily_call_limit_blocking=_parse_bool(
+            overrides.get("daily_call_limit_blocking"), settings.daily_call_limit_blocking
+        ),
+        debug=_parse_bool(overrides.get("debug"), settings.debug),
+        debug_dir=Path(overrides.get("debug_dir", str(settings.debug_dir))).expanduser(),
+    )
+
+
+def _environment_runtime_settings(settings: Settings) -> Settings:
+    """Build the non-secret runtime defaults without revalidating startup secrets."""
+    return replace(
+        settings,
+        upstream_url=os.getenv("BEACON_UPSTREAM_URL", settings.upstream_url),
+        read_timeout=_parse_positive_float(
+            os.getenv("BEACON_READ_TIMEOUT", "600"), "BEACON_READ_TIMEOUT", 600
+        ),
+        refresh_interval=_parse_positive_float(
+            os.getenv("BEACON_UI_REFRESH_INTERVAL", "1.0"),
+            "BEACON_UI_REFRESH_INTERVAL",
+            1.0,
+        ),
+        daily_call_limit=_parse_limit(os.getenv("BEACON_DAILY_CALL_LIMIT"), None),
+        daily_call_limit_blocking=_bool_env("BEACON_DAILY_CALL_LIMIT_BLOCKING"),
+        debug=_bool_env("BEACON_DEBUG"),
+        debug_dir=Path(
+            os.getenv("BEACON_DEBUG_DIR", Path.cwd() / "beacon-debug")
+        ).expanduser(),
+    )
+
+
+def _serialize_runtime_override(key: str, value) -> str | None:
+    if value is None:
+        return None
+    if key == "upstream_url":
+        upstream = str(value).strip().rstrip("/")
+        if not _valid_upstream_url(upstream):
+            raise ValueError("upstream_url must be a valid HTTP or HTTPS URL")
+        return upstream
+    if key in {"read_timeout", "refresh_interval"}:
+        parsed = _parse_positive_float(str(value), key, 0)
+        if parsed <= 0:
+            raise ValueError(f"{key} must be greater than zero")
+        return str(int(parsed)) if parsed.is_integer() else str(parsed)
+    if key == "daily_call_limit":
+        parsed = _parse_limit(str(value), None)
+        if parsed is None:
+            raise ValueError("daily_call_limit must be a positive integer")
+        return str(parsed)
+    if key in {"daily_call_limit_blocking", "debug"}:
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be boolean")
+        return "true" if value else "false"
+    if key == "debug_dir":
+        path = str(value).strip()
+        if not path:
+            raise ValueError("debug_dir must not be empty")
+        return path
+    raise ValueError(f"Unsupported configuration key: {key}")
 
 
 def _read_port() -> int:
@@ -69,7 +194,12 @@ def _read_port() -> int:
 
 
 def _load_settings(no_ui: bool = False) -> Settings:
-    upstream = os.getenv("BEACON_UPSTREAM_URL", "").strip().rstrip("/")
+    repository.init()
+    overrides = repository.get_config_overrides()
+    env_upstream = os.getenv("BEACON_UPSTREAM_URL", "").strip().rstrip("/")
+    upstream = overrides.get("upstream_url", env_upstream).strip().rstrip("/")
+    if not _valid_upstream_url(upstream):
+        upstream = env_upstream
     token = os.getenv("BEACON_BEARER_TOKEN", "").strip()
     if not upstream:
         raise SystemExit("Error: BEACON_UPSTREAM_URL is missing. Copy .env.example and fill it in.")
@@ -85,17 +215,15 @@ def _load_settings(no_ui: bool = False) -> Settings:
             daily_limit = int(raw_limit)
         except ValueError as exc:
             raise SystemExit(f"Error: BEACON_DAILY_CALL_LIMIT is invalid: {raw_limit!r}") from exc
-    raw_refresh_interval = os.getenv("BEACON_UI_REFRESH_INTERVAL", "1.0").strip()
-    try:
-        refresh_interval = float(raw_refresh_interval)
-    except ValueError as exc:
-        raise SystemExit(
-            f"Error: BEACON_UI_REFRESH_INTERVAL is invalid: {raw_refresh_interval!r}"
-        ) from exc
-    if refresh_interval <= 0:
-        raise SystemExit("Error: BEACON_UI_REFRESH_INTERVAL must be greater than zero")
-
-    return Settings(
+    read_timeout = _parse_positive_float(
+        os.getenv("BEACON_READ_TIMEOUT", "600"), "BEACON_READ_TIMEOUT", 600
+    )
+    refresh_interval = _parse_positive_float(
+        os.getenv("BEACON_UI_REFRESH_INTERVAL", "1.0"),
+        "BEACON_UI_REFRESH_INTERVAL",
+        1.0,
+    )
+    settings = Settings(
         upstream_url=upstream,
         bearer_token=token,
         host=os.getenv("BEACON_HOST", "127.0.0.1").strip() or "127.0.0.1",
@@ -105,7 +233,10 @@ def _load_settings(no_ui: bool = False) -> Settings:
         daily_call_limit=daily_limit,
         daily_call_limit_blocking=_bool_env("BEACON_DAILY_CALL_LIMIT_BLOCKING"),
         refresh_interval=refresh_interval,
+        read_timeout=read_timeout,
+        debug_dir=Path(os.getenv("BEACON_DEBUG_DIR", Path.cwd() / "beacon-debug")).expanduser(),
     )
+    return _apply_runtime_overrides(settings, overrides)
 
 
 def _json_log(event: str, **fields) -> None:
@@ -178,6 +309,11 @@ def _parse_usage(body: bytes) -> tuple[int, int, str | None]:
         return 0, 0, None
 
 
+def _recorded_stream_status(status: int, completed: bool) -> int:
+    """Use a non-success status for streams that never finish upstream."""
+    return status if completed else 499
+
+
 class _SSEUsageTracker:
     def __init__(self) -> None:
         self._buffer = ""
@@ -228,10 +364,10 @@ class _SSEUsageTracker:
         )
 
 
-def _dump_debug(ts: str, chunks: list[bytes]) -> None:
-    _DEBUG_DIR.mkdir(exist_ok=True)
+def _dump_debug(ts: str, chunks: list[bytes], debug_dir: Path) -> None:
+    debug_dir.mkdir(exist_ok=True)
     safe_ts = ts.replace(":", "-").replace("+", "")
-    path = _DEBUG_DIR / f"stream_{safe_ts}.txt"
+    path = debug_dir / f"stream_{safe_ts}.txt"
     with path.open("w") as f:
         for chunk in chunks:
             f.write(chunk.decode(errors="replace"))
@@ -246,9 +382,14 @@ def _emit(event: str, **fields) -> None:
 _WEB_DIR = Path(__file__).with_name("web")
 
 
+def _current_settings(request: web.Request) -> Settings:
+    return request.app["settings_ref"]["value"]
+
+
 def _stats_json(row) -> dict[str, int | float]:
     return {
         "total": row["total"] or 0,
+        "successful": row["successful"] or 0,
         "input_tokens": row["total_in"] or 0,
         "output_tokens": row["total_out"] or 0,
         "average_ms": round(row["avg_ms"] or 0),
@@ -291,7 +432,8 @@ async def _dashboard_data(request: web.Request) -> web.Response:
             or query in (call["model"] or "").casefold()
         ]
 
-    settings: Settings = request.app["settings"]
+    settings = _current_settings(request)
+    usage_start = (datetime.now(timezone.utc).date() - timedelta(days=6)).isoformat()
     return web.json_response({
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "stats": {
@@ -304,8 +446,62 @@ async def _dashboard_data(request: web.Request) -> web.Response:
             "limit": settings.daily_call_limit,
         },
         "refresh_interval": settings.refresh_interval,
+        "usage": [
+            {
+                "day": row["day"],
+                "successful": row["successful"] or 0,
+                "input_tokens": row["total_in"] or 0,
+                "output_tokens": row["total_out"] or 0,
+            }
+            for row in repository.query_usage_by_day(usage_start)
+        ],
         "calls": [_call_json(call) for call in calls],
     })
+
+
+def _runtime_config_json(settings: Settings) -> dict[str, object]:
+    return {
+        "upstream_url": settings.upstream_url,
+        "read_timeout": settings.read_timeout,
+        "refresh_interval": settings.refresh_interval,
+        "daily_call_limit": settings.daily_call_limit,
+        "daily_call_limit_blocking": settings.daily_call_limit_blocking,
+        "debug": settings.debug,
+        "debug_dir": str(settings.debug_dir),
+    }
+
+
+async def _dashboard_config(request: web.Request) -> web.Response:
+    settings = _current_settings(request)
+    return web.json_response({
+        "settings": _runtime_config_json(settings),
+        "overrides": repository.get_config_overrides(),
+    })
+
+
+async def _dashboard_config_update(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        return web.json_response({"error": "Configuration must be a JSON object."}, status=400)
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "Configuration must be a JSON object."}, status=400)
+
+    try:
+        updates = {}
+        for key, value in payload.items():
+            if key not in _RUNTIME_CONFIG_KEYS:
+                raise ValueError(f"Unsupported configuration key: {key}")
+            updates[key] = _serialize_runtime_override(key, value)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+    repository.update_config_overrides(updates)
+    current = _environment_runtime_settings(_current_settings(request))
+    request.app["settings_ref"]["value"] = _apply_runtime_overrides(
+        current, repository.get_config_overrides()
+    )
+    return await _dashboard_config(request)
 
 
 async def _security_headers(_request: web.Request, response: web.StreamResponse) -> None:
@@ -323,7 +519,7 @@ async def _security_headers(_request: web.Request, response: web.StreamResponse)
 
 
 async def _handle(request: web.Request) -> web.StreamResponse:
-    settings: Settings = request.app["settings"]
+    settings = _current_settings(request)
 
     # Browser discovery requests such as /favicon.ico and /robots.txt must not consume upstream quota or become dashboard calls.
     if not _is_beacon_path(request.path):
@@ -366,8 +562,7 @@ async def _handle(request: web.Request) -> web.StreamResponse:
     )
 
     # Some upstreams may take more than two minutes before the first byte.
-    read_timeout = float(os.getenv("BEACON_READ_TIMEOUT", "600"))
-    timeout = httpx.Timeout(connect=10.0, read=read_timeout, write=30.0, pool=10.0)
+    timeout = httpx.Timeout(connect=10.0, read=settings.read_timeout, write=30.0, pool=10.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         if is_stream:
             return await _handle_stream(
@@ -380,6 +575,7 @@ async def _handle(request: web.Request) -> web.StreamResponse:
                 t0=t0,
                 request_id=request_id,
                 debug=settings.debug,
+                debug_dir=settings.debug_dir,
             )
         return await _handle_json(
             request=request,
@@ -464,10 +660,12 @@ async def _handle_stream(
     t0: float,
     request_id: str,
     debug: bool,
+    debug_dir: Path,
 ) -> web.StreamResponse:
     tracker = _SSEUsageTracker()
     chunks: list[bytes] = []
     status = 502
+    stream_complete = False
 
     try:
         async with client.stream(request.method, url, headers=headers, content=body) as resp:
@@ -492,9 +690,21 @@ async def _handle_stream(
                         await stream_resp.write(chunk)
                     except (ClientConnectionResetError, ConnectionResetError, asyncio.CancelledError):
                         break
+            except httpx.HTTPError as exc:
+                _emit(
+                    "request.stream_error",
+                    request_id=request_id,
+                    method=request.method,
+                    endpoint=_upstream_rel_url(request),
+                    error=exc.__class__.__name__,
+                    stream=True,
+                )
+            else:
+                stream_complete = True
             finally:
                 tracker.finish()
                 duration_ms = int((time.perf_counter() - t0) * 1000)
+                recorded_status = _recorded_stream_status(status, stream_complete)
                 repository.insert_call(
                     ts,
                     _upstream_rel_url(request),
@@ -502,7 +712,7 @@ async def _handle_stream(
                     tracker.input_tok,
                     tracker.output_tok,
                     duration_ms,
-                    status,
+                    recorded_status,
                 )
                 _emit(
                     "request.finish",
@@ -510,6 +720,7 @@ async def _handle_stream(
                     method=request.method,
                     endpoint=_upstream_rel_url(request),
                     status=status,
+                    completed=stream_complete,
                     duration_ms=duration_ms,
                     input_tokens=tracker.input_tok,
                     output_tokens=tracker.output_tok,
@@ -517,7 +728,7 @@ async def _handle_stream(
                     stream=True,
                 )
                 if debug:
-                    _dump_debug(ts, chunks)
+                    _dump_debug(ts, chunks, debug_dir)
 
             try:
                 await stream_resp.write_eof()
@@ -544,11 +755,14 @@ async def _main_server(settings: Settings) -> None:
     repository.init()
     app = web.Application()
     app["settings"] = settings
+    app["settings_ref"] = {"value": settings}
     app.on_response_prepare.append(_security_headers)
     if not settings.no_ui:
         app.router.add_get("/", _dashboard_page)
         app.router.add_get("/dashboard", _dashboard_page)
         app.router.add_get("/dashboard/api", _dashboard_data)
+        app.router.add_get("/dashboard/api/config", _dashboard_config)
+        app.router.add_put("/dashboard/api/config", _dashboard_config_update)
         app.router.add_static("/dashboard/static", _WEB_DIR / "static")
     app.router.add_route("*", "/{path_info:.*}", _handle)
     runner = web.AppRunner(app)

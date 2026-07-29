@@ -44,17 +44,25 @@ class TestBillableCountToday:
         _insert("2026-07-04", 404)
         assert repository.query_billable_count_today("2026-07-04") == 0
 
-    def test_other_4xx_errors_count(self):
+    def test_excludes_non_successful_4xx_errors(self):
         _insert("2026-07-04", 400)
         _insert("2026-07-04", 401)
         _insert("2026-07-04", 403)
         _insert("2026-07-04", 429)
-        assert repository.query_billable_count_today("2026-07-04") == 4
+        assert repository.query_billable_count_today("2026-07-04") == 0
 
-    def test_5xx_errors_count(self):
+    def test_excludes_5xx_errors(self):
         _insert("2026-07-04", 500)
         _insert("2026-07-04", 502)
-        assert repository.query_billable_count_today("2026-07-04") == 2
+        assert repository.query_billable_count_today("2026-07-04") == 0
+
+    def test_counts_only_2xx_responses(self):
+        _insert("2026-07-04", 200)
+        _insert("2026-07-04", 201)
+        _insert("2026-07-04", 204)
+        _insert("2026-07-04", 300)
+        _insert("2026-07-04", 500)
+        assert repository.query_billable_count_today("2026-07-04") == 3
 
     def test_excludes_yesterday(self):
         repository.insert_call("2026-07-03T23:59:59", "/v1/messages", "provider-model", 10, 5, 100, 200)

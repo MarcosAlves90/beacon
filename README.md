@@ -90,6 +90,18 @@ Dashboard filters are passed as `view=recent|errors` and optional `q`, which mat
 | `BEACON_DEBUG` | `false` | Write raw streamed responses to the debug directory. |
 | `BEACON_DEBUG_DIR` | `beacon-debug` | Directory for raw debug streams. |
 
+The dashboard can override the non-secret runtime settings `BEACON_UPSTREAM_URL`, `BEACON_READ_TIMEOUT`,
+`BEACON_UI_REFRESH_INTERVAL`, `BEACON_DAILY_CALL_LIMIT`,
+`BEACON_DAILY_CALL_LIMIT_BLOCKING`, `BEACON_DEBUG`, and `BEACON_DEBUG_DIR`.
+Environment values are the defaults; valid values saved from the dashboard are
+persisted in Beacon's SQLite database and take precedence until cleared. The
+bearer token remains environment-only and is never returned by
+`/dashboard/api/config`.
+
+Only upstream HTTP 2xx responses count toward daily usage. Failed responses and
+transport exceptions remain visible in the Calls and Errors views for diagnosis
+but do not consume the daily limit.
+
 ## Development
 
 Install test dependencies and run the complete suite:

@@ -30,6 +30,11 @@ CREATE INDEX IF NOT EXISTS idx_calls_ts ON calls(ts);
 CREATE INDEX IF NOT EXISTS idx_calls_endpoint ON calls(endpoint);
 CREATE INDEX IF NOT EXISTS idx_calls_model ON calls(model);
 CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);
+
+CREATE TABLE IF NOT EXISTS app_config (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL
+);
 """
 
 
@@ -69,11 +74,31 @@ def insert_call(
         )
 
 
+def get_config_overrides() -> dict[str, str]:
+    with _conn() as conn:
+        rows = conn.execute("SELECT key, value FROM app_config ORDER BY key").fetchall()
+        return {row["key"]: row["value"] for row in rows}
+
+
+def update_config_overrides(values: dict[str, str | None]) -> None:
+    with _conn() as conn:
+        for key, value in values.items():
+            if value is None:
+                conn.execute("DELETE FROM app_config WHERE key = ?", (key,))
+            else:
+                conn.execute(
+                    """INSERT INTO app_config(key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (key, value),
+                )
+
+
 def query_stats_alltime() -> sqlite3.Row:
     with _conn() as conn:
         return conn.execute(
             """SELECT
                 COUNT(*)                                        AS total,
+                SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS successful,
                 SUM(input_tok)                                  AS total_in,
                 SUM(output_tok)                                 AS total_out,
                 AVG(duration_ms)                                AS avg_ms,
@@ -88,6 +113,7 @@ def query_stats_today(today_prefix: str) -> sqlite3.Row:
         return conn.execute(
             """SELECT
                 COUNT(*)                                        AS total,
+                SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS successful,
                 SUM(input_tok)                                  AS total_in,
                 SUM(output_tok)                                 AS total_out,
                 AVG(duration_ms)                                AS avg_ms,
@@ -99,10 +125,11 @@ def query_stats_today(today_prefix: str) -> sqlite3.Row:
 
 
 def query_billable_count_today(today_prefix: str) -> int:
-    """Count today's non-404 calls used by the daily limit and progress bar."""
+    """Count today's successful upstream executions used by the daily limit."""
     with _conn() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM calls WHERE ts >= ? AND status != 404",
+            """SELECT COUNT(*) AS cnt FROM calls
+               WHERE ts >= ? AND status >= 200 AND status < 300""",
             (today_prefix + "T00:00:00",),
         ).fetchone()
         return row["cnt"] or 0
@@ -114,6 +141,7 @@ def query_stats_month(month_prefix: str) -> sqlite3.Row:
         return conn.execute(
             """SELECT
                 COUNT(*)                                        AS total,
+                SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS successful,
                 SUM(input_tok)                                  AS total_in,
                 SUM(output_tok)                                 AS total_out,
                 AVG(duration_ms)                                AS avg_ms,
@@ -132,6 +160,22 @@ def query_calls_recent(limit: int = 25) -> list[sqlite3.Row]:
                ORDER BY ts DESC
                LIMIT ?""",
             (limit,),
+        ).fetchall()
+
+
+def query_usage_by_day(date_from: str) -> list[sqlite3.Row]:
+    """Return successful usage grouped by UTC calendar day."""
+    with _conn() as conn:
+        return conn.execute(
+            """SELECT substr(ts, 1, 10) AS day,
+                      COUNT(*) AS successful,
+                      SUM(input_tok) AS total_in,
+                      SUM(output_tok) AS total_out
+               FROM calls
+               WHERE ts >= ? AND status >= 200 AND status < 300
+               GROUP BY substr(ts, 1, 10)
+               ORDER BY day""",
+            (date_from + "T00:00:00",),
         ).fetchall()
 
 

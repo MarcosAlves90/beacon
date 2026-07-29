@@ -1,7 +1,8 @@
 {
   "private": true,
   "scripts": {
-    "build:css": "tailwindcss -i ./src/beacon/web/styles.css -o ./src/beacon/web/static/styles.css --minify"
+    "build:css": "tailwindcss -i ./src/beacon/web/styles.css -o ./src/beacon/web/static/styles.css --minify",
+    "verify": ".venv/bin/python -m pytest -q && npm run build:css"
   },
   "devDependencies": {
     "tailwindcss": "^3.4.17"
