@@ -64,6 +64,21 @@ class TestBillableCountToday:
         _insert("2026-07-04", 500)
         assert repository.query_billable_count_today("2026-07-04") == 3
 
+    def test_custom_status_codes_replace_default_rule(self):
+        _insert("2026-07-04", 200)
+        _insert("2026-07-04", 201)
+        _insert("2026-07-04", 429)
+
+        assert repository.query_billable_count_today("2026-07-04", (201, 429)) == 2
+
+    def test_custom_status_codes_apply_to_stats(self):
+        _insert("2026-07-04", 200)
+        _insert("2026-07-04", 500)
+
+        stats = repository.query_stats_today("2026-07-04", (500,))
+
+        assert stats["successful"] == 1
+
     def test_excludes_yesterday(self):
         repository.insert_call("2026-07-03T23:59:59", "/v1/messages", "provider-model", 10, 5, 100, 200)
         _insert("2026-07-04", 200)

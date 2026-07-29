@@ -7,4 +7,14 @@
   .field input { @apply rounded-xl border border-black/10 bg-white px-3 py-2.5 text-[#1d1d1f] shadow-sm outline-none transition focus:border-[#007aff] focus:ring-4 focus:ring-[#007aff]/10; }
   .toggle { @apply flex items-center gap-3 self-end rounded-xl border border-black/5 bg-black/[0.025] px-3 py-3 text-sm font-medium text-[#1d1d1f]; }
   .toggle input { @apply h-4 w-4 accent-[#007aff]; }
+  #limit-history { max-height: 12rem; overflow-y: auto; }
+  .settings-modal { @apply m-auto max-h-[calc(100vh-2rem)] w-[min(44rem,calc(100vw-2rem))] overflow-hidden rounded-3xl border-0 bg-transparent p-0 text-[#1d1d1f] shadow-none; }
+  .settings-modal::backdrop { @apply bg-[#1d1d1f]/25 backdrop-blur-sm; }
+  .settings-card { @apply overflow-hidden rounded-3xl border border-black/10 bg-[#fefefe]/95 shadow-[0_24px_80px_rgba(0,0,0,0.22)]; }
+  .settings-scroll { @apply max-h-[calc(100vh-7rem)] overflow-y-auto; }
+  @media (max-width: 640px) {
+    .settings-modal { @apply max-h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]; }
+    .settings-scroll { @apply max-h-[calc(100vh-6rem)]; }
+    #config-form button { width: 100%; }
+  }
 }

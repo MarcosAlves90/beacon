@@ -24,28 +24,48 @@
 
       <section id="charts" class="mt-8 grid gap-4 lg:grid-cols-3" aria-label="Usage charts"></section>
 
-      <section class="mt-8 rounded-3xl border border-black/5 bg-white/80 p-6 shadow-[0_12px_40px_rgba(0,0,0,0.06)]" aria-labelledby="config-title">
-        <div class="mb-5 flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <h2 id="config-title" class="text-lg font-semibold">Runtime configuration</h2>
-            <p class="mt-1 text-sm text-[#6e6e73]">Environment values are defaults; saved values override them locally.</p>
+      <button id="settings-button" class="fixed bottom-6 right-6 z-20 inline-flex h-12 w-12 items-center justify-center rounded-full border border-black/10 bg-white text-[#1d1d1f] shadow-[0_10px_30px_rgba(0,0,0,0.14)] transition hover:-translate-y-0.5 hover:bg-[#f5f5f7] focus:outline-none focus:ring-4 focus:ring-[#007aff]/25 sm:bottom-8 sm:right-8" type="button" aria-label="Open Beacon configuration" aria-haspopup="dialog" aria-controls="settings-modal">
+        <span aria-hidden="true" class="text-xl leading-none">⚙</span>
+      </button>
+
+      <dialog id="settings-modal" class="settings-modal" aria-labelledby="settings-modal-title">
+        <div class="settings-card">
+          <div class="flex items-start justify-between gap-4 border-b border-black/5 px-5 py-4 sm:px-6">
+            <div>
+              <h2 id="settings-modal-title" class="text-lg font-semibold">Runtime configuration</h2>
+              <p class="mt-1 text-sm text-[#6e6e73]">Environment defaults, usage rules, and local budgets.</p>
+            </div>
+            <button id="settings-close" class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-black/[0.04] text-xl leading-none text-[#6e6e73] transition hover:bg-black/[0.08] hover:text-[#1d1d1f] focus:outline-none focus:ring-4 focus:ring-[#007aff]/20" type="button" aria-label="Close Beacon configuration">×</button>
           </div>
-          <p class="max-w-sm text-right text-xs text-[#6e6e73]">The bearer token remains environment-only and is never shown here.</p>
-        </div>
+          <div class="settings-scroll px-5 py-5 sm:px-6">
+            <div class="mb-5 flex flex-wrap items-start justify-between gap-4">
+              <p class="text-sm text-[#6e6e73]">Saved values override environment defaults. The bearer token remains environment-only.</p>
+              <p id="active-status-rule" class="rounded-full bg-[#007aff]/10 px-3 py-1 text-xs font-semibold text-[#007aff]" role="status">Default: HTTP 2xx</p>
+            </div>
         <form id="config-form" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <label class="field sm:col-span-2"><span>Upstream URL</span><input id="upstream-url" name="upstream_url" type="url" required /></label>
           <label class="field"><span>Read timeout (seconds)</span><input id="read-timeout" name="read_timeout" type="number" min="1" step="1" required /></label>
           <label class="field"><span>Dashboard refresh (seconds)</span><input id="refresh-interval" name="refresh_interval" type="number" min="0.25" step="0.25" required /></label>
-          <label class="field"><span>Daily successful-call limit</span><input id="daily-limit" name="daily_call_limit" type="number" min="1" step="1" placeholder="No limit" /></label>
-          <label class="toggle"><input id="limit-blocking" name="daily_call_limit_blocking" type="checkbox" /><span>Block after daily limit</span></label>
-          <label class="toggle"><input id="debug" name="debug" type="checkbox" /><span>Write streamed debug files</span></label>
-          <label class="field"><span>Debug directory</span><input id="debug-dir" name="debug_dir" type="text" required /></label>
+          <label class="field"><span>Daily successful-call limit</span><input id="daily-limit" name="daily_call_limit" type="number" min="0" step="1" placeholder="No limit" /></label>
+          <label class="field"><span>Monthly successful-call limit</span><input id="monthly-limit" name="monthly_call_limit" type="number" min="0" step="1" placeholder="No limit" /></label>
+          <label class="field sm:col-span-2 lg:col-span-3"><span>Counted HTTP status codes</span><input id="counted-status-codes" name="counted_status_codes" type="text" inputmode="numeric" placeholder="Default: 200-299" aria-describedby="status-codes-help" /><span id="status-codes-help" class="text-xs font-normal">Enter comma-separated codes to replace the default 2xx rule.</span></label>
+          <label class="toggle sm:col-span-1 lg:col-span-1"><input id="limit-blocking" name="daily_call_limit_blocking" type="checkbox" /><span>Block after daily limit</span></label>
+          <label class="toggle sm:col-span-2 lg:col-span-2"><input id="debug" name="debug" type="checkbox" /><span>Write streamed debug files</span></label>
+          <label class="field sm:col-span-2 lg:col-span-3"><span>Debug directory</span><input id="debug-dir" name="debug_dir" type="text" required /></label>
           <div class="flex items-center gap-3 sm:col-span-2 lg:col-span-3">
             <button class="rounded-full bg-[#007aff] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#006fe6] focus:outline-none focus:ring-4 focus:ring-[#007aff]/20" type="submit">Save configuration</button>
+            <button id="suggest-daily-limit" class="rounded-full border border-black/10 bg-white px-5 py-2.5 text-sm font-semibold text-[#1d1d1f] shadow-sm transition hover:bg-black/[0.025] focus:outline-none focus:ring-4 focus:ring-[#007aff]/20" type="button">Suggest daily limit</button>
             <span id="config-status" class="text-sm text-[#6e6e73]" role="status" aria-live="polite"></span>
           </div>
         </form>
-      </section>
+            <p id="monthly-budget-status" class="mt-4 text-sm text-[#6e6e73]" role="status" aria-live="polite"></p>
+            <div class="mt-5 border-t border-black/5 pt-4">
+              <h3 class="text-sm font-semibold text-[#1d1d1f]">Previous saved limits</h3>
+              <ol id="limit-history" class="mt-2 grid gap-2 text-xs text-[#6e6e73]"></ol>
+            </div>
+          </div>
+        </div>
+      </dialog>
 
       <section class="mt-8 rounded-3xl border border-black/5 bg-white/80 shadow-[0_12px_40px_rgba(0,0,0,0.06)]">
         <div class="flex flex-wrap items-center justify-between gap-4 border-b border-black/5 p-5">

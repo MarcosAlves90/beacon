@@ -15,8 +15,9 @@ import json
 import os
 import time
 import uuid
+from calendar import monthrange
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -51,11 +52,15 @@ class Settings:
     refresh_interval: float
     read_timeout: float = 600.0
     debug_dir: Path = Path.cwd() / "beacon-debug"
+    counted_status_codes: tuple[int, ...] = tuple(range(200, 300))
+    monthly_call_limit: int | None = None
 
 
 _RUNTIME_CONFIG_KEYS = frozenset(
     {
         "upstream_url",
+        "counted_status_codes",
+        "monthly_call_limit",
         "read_timeout",
         "refresh_interval",
         "daily_call_limit",
@@ -85,7 +90,7 @@ def _parse_limit(raw: str | None, fallback: int | None) -> int | None:
         value = int(raw)
     except (TypeError, ValueError):
         return fallback
-    return value if value > 0 else fallback
+    return value if value >= 0 else fallback
 
 
 def _parse_bool(raw: str | None, fallback: bool) -> bool:
@@ -97,6 +102,42 @@ def _parse_bool(raw: str | None, fallback: bool) -> bool:
     if normalized in {"0", "false", "no", "off"}:
         return False
     return fallback
+
+
+def _parse_status_codes(raw: str | None, fallback: tuple[int, ...]) -> tuple[int, ...]:
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        values = json.loads(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if not isinstance(values, list) or not values:
+        return fallback
+    try:
+        codes = tuple(sorted({int(value) for value in values}))
+    except (TypeError, ValueError):
+        return fallback
+    if any(code < 100 or code > 599 for code in codes):
+        return fallback
+    return codes
+
+
+def _parse_status_codes_input(value) -> tuple[int, ...]:
+    if isinstance(value, str):
+        raw_values = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, list):
+        raw_values = value
+    else:
+        raise ValueError("counted_status_codes must be a comma-separated list")
+    if not raw_values:
+        raise ValueError("counted_status_codes must include at least one status")
+    try:
+        codes = tuple(sorted({int(item) for item in raw_values}))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("counted_status_codes must contain integers") from exc
+    if any(code < 100 or code > 599 for code in codes):
+        raise ValueError("counted_status_codes must be between 100 and 599")
+    return codes
 
 
 def _valid_upstream_url(value: str) -> bool:
@@ -127,6 +168,12 @@ def _apply_runtime_overrides(settings: Settings, overrides: dict[str, str]) -> S
         ),
         debug=_parse_bool(overrides.get("debug"), settings.debug),
         debug_dir=Path(overrides.get("debug_dir", str(settings.debug_dir))).expanduser(),
+        counted_status_codes=_parse_status_codes(
+            overrides.get("counted_status_codes"), settings.counted_status_codes
+        ),
+        monthly_call_limit=_parse_limit(
+            overrides.get("monthly_call_limit"), settings.monthly_call_limit
+        ),
     )
 
 
@@ -149,6 +196,8 @@ def _environment_runtime_settings(settings: Settings) -> Settings:
         debug_dir=Path(
             os.getenv("BEACON_DEBUG_DIR", Path.cwd() / "beacon-debug")
         ).expanduser(),
+        counted_status_codes=tuple(range(200, 300)),
+        monthly_call_limit=_parse_limit(os.getenv("BEACON_MONTHLY_CALL_LIMIT"), None),
     )
 
 
@@ -160,6 +209,13 @@ def _serialize_runtime_override(key: str, value) -> str | None:
         if not _valid_upstream_url(upstream):
             raise ValueError("upstream_url must be a valid HTTP or HTTPS URL")
         return upstream
+    if key == "counted_status_codes":
+        return json.dumps(list(_parse_status_codes_input(value)))
+    if key == "monthly_call_limit":
+        parsed = _parse_limit(str(value), None)
+        if parsed is None:
+            raise ValueError("monthly_call_limit must be a non-negative integer")
+        return str(parsed)
     if key in {"read_timeout", "refresh_interval"}:
         parsed = _parse_positive_float(str(value), key, 0)
         if parsed <= 0:
@@ -168,7 +224,7 @@ def _serialize_runtime_override(key: str, value) -> str | None:
     if key == "daily_call_limit":
         parsed = _parse_limit(str(value), None)
         if parsed is None:
-            raise ValueError("daily_call_limit must be a positive integer")
+            raise ValueError("daily_call_limit must be a non-negative integer")
         return str(parsed)
     if key in {"daily_call_limit_blocking", "debug"}:
         if not isinstance(value, bool):
@@ -235,6 +291,8 @@ def _load_settings(no_ui: bool = False) -> Settings:
         refresh_interval=refresh_interval,
         read_timeout=read_timeout,
         debug_dir=Path(os.getenv("BEACON_DEBUG_DIR", Path.cwd() / "beacon-debug")).expanduser(),
+        counted_status_codes=tuple(range(200, 300)),
+        monthly_call_limit=_parse_limit(os.getenv("BEACON_MONTHLY_CALL_LIMIT"), None),
     )
     return _apply_runtime_overrides(settings, overrides)
 
@@ -386,6 +444,87 @@ def _current_settings(request: web.Request) -> Settings:
     return request.app["settings_ref"]["value"]
 
 
+def _status_rule_label(status_codes: tuple[int, ...], custom: bool) -> str:
+    if not custom:
+        return "Default: HTTP 2xx"
+    return "Explicit: " + ", ".join(str(code) for code in status_codes)
+
+
+def _is_custom_status_rule(settings: Settings, overrides: dict[str, str]) -> bool:
+    return (
+        "counted_status_codes" in overrides
+        or settings.counted_status_codes != tuple(range(200, 300))
+    )
+
+
+def _monthly_budget(
+    *,
+    today: date,
+    used: int,
+    daily_limit: int | None,
+    monthly_limit: int | None,
+    include_suggestion: bool = False,
+) -> dict[str, int | str | None]:
+    days_in_month = monthrange(today.year, today.month)[1]
+    days_remaining = max(days_in_month - today.day, 0)
+    daily_limit_valid = daily_limit is None or daily_limit >= 0
+    monthly_limit_valid = monthly_limit is None or monthly_limit >= 0
+    remaining = (
+        max(monthly_limit - used, 0)
+        if monthly_limit is not None and monthly_limit_valid
+        else None
+    )
+    if not daily_limit_valid:
+        daily_limit_validation = "invalid"
+    elif daily_limit is None:
+        daily_limit_validation = "not_configured"
+    else:
+        daily_limit_validation = "valid"
+    if monthly_limit is None or not monthly_limit_valid or daily_limit is None:
+        monthly_budget_consistency = "not_configured"
+    elif daily_limit * days_in_month <= monthly_limit:
+        monthly_budget_consistency = "consistent"
+    else:
+        monthly_budget_consistency = "exceeds_monthly_budget"
+    if monthly_limit is None:
+        monthly_usage_status = "not_configured"
+    elif not monthly_limit_valid:
+        monthly_usage_status = "invalid"
+    elif used > monthly_limit:
+        monthly_usage_status = "exceeded"
+    elif used == monthly_limit:
+        monthly_usage_status = "at_limit"
+    else:
+        monthly_usage_status = "within_budget"
+    result: dict[str, int | str | None] = {
+        "limit": monthly_limit,
+        "used": used,
+        "remaining": remaining,
+        "days_in_month": days_in_month,
+        "days_elapsed": today.day,
+        "days_remaining": days_remaining,
+        "daily_limit": daily_limit,
+        "daily_limit_valid": daily_limit_valid,
+        "daily_limit_validation": daily_limit_validation,
+        "monthly_budget_consistency": monthly_budget_consistency,
+        "monthly_usage_status": monthly_usage_status,
+        # Backward-compatible alias; new clients should use the explicit field.
+        "daily_limit_status": monthly_budget_consistency,
+    }
+    if monthly_usage_status == "exceeded":
+        result["warning"] = "Monthly budget exceeded by current usage."
+    if include_suggestion and monthly_limit is not None and monthly_limit_valid:
+        suggested = monthly_limit // days_in_month
+        result["suggested_daily_limit"] = suggested
+        result["suggestion_explanation"] = (
+            "Calculated from the full monthly budget and calendar days. "
+            "Zero is valid when the monthly budget is lower than the days in the month."
+            if suggested == 0
+            else "Calculated from the full monthly budget and calendar days."
+        )
+    return result
+
+
 def _stats_json(row) -> dict[str, int | float]:
     return {
         "total": row["total"] or 0,
@@ -418,9 +557,10 @@ async def _dashboard_data(request: web.Request) -> web.Response:
     month = today[:7]
     view = request.query.get("view", "recent")
     query = request.query.get("q", "").strip().casefold()
-    all_stats = repository.query_stats_alltime()
-    today_stats = repository.query_stats_today(today)
-    month_stats = repository.query_stats_month(month)
+    settings = _current_settings(request)
+    all_stats = repository.query_stats_alltime(settings.counted_status_codes)
+    today_stats = repository.query_stats_today(today, settings.counted_status_codes)
+    month_stats = repository.query_stats_month(month, settings.counted_status_codes)
     calls = repository.query_calls_recent(50)
     if view == "errors":
         calls = [call for call in calls if call["status"] >= 400]
@@ -432,7 +572,6 @@ async def _dashboard_data(request: web.Request) -> web.Response:
             or query in (call["model"] or "").casefold()
         ]
 
-    settings = _current_settings(request)
     usage_start = (datetime.now(timezone.utc).date() - timedelta(days=6)).isoformat()
     return web.json_response({
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -442,9 +581,19 @@ async def _dashboard_data(request: web.Request) -> web.Response:
             "month": _stats_json(month_stats),
         },
         "daily_limit": {
-            "used": repository.query_billable_count_today(today),
+            "used": repository.query_billable_count_today(today, settings.counted_status_codes),
             "limit": settings.daily_call_limit,
         },
+        "counted_status_rule": _status_rule_label(
+            settings.counted_status_codes,
+            _is_custom_status_rule(settings, repository.get_config_overrides()),
+        ),
+        "monthly_budget": _monthly_budget(
+            today=datetime.now(timezone.utc).date(),
+            used=month_stats["successful"] or 0,
+            daily_limit=settings.daily_call_limit,
+            monthly_limit=settings.monthly_call_limit,
+        ),
         "refresh_interval": settings.refresh_interval,
         "usage": [
             {
@@ -453,13 +602,17 @@ async def _dashboard_data(request: web.Request) -> web.Response:
                 "input_tokens": row["total_in"] or 0,
                 "output_tokens": row["total_out"] or 0,
             }
-            for row in repository.query_usage_by_day(usage_start)
+            for row in repository.query_usage_by_day(usage_start, settings.counted_status_codes)
         ],
         "calls": [_call_json(call) for call in calls],
     })
 
 
-def _runtime_config_json(settings: Settings) -> dict[str, object]:
+def _runtime_config_json(
+    settings: Settings,
+    overrides: dict[str, str],
+) -> dict[str, object]:
+    custom_status_codes = _is_custom_status_rule(settings, overrides)
     return {
         "upstream_url": settings.upstream_url,
         "read_timeout": settings.read_timeout,
@@ -468,14 +621,29 @@ def _runtime_config_json(settings: Settings) -> dict[str, object]:
         "daily_call_limit_blocking": settings.daily_call_limit_blocking,
         "debug": settings.debug,
         "debug_dir": str(settings.debug_dir),
+        "counted_status_codes": list(settings.counted_status_codes) if custom_status_codes else None,
+        "counted_status_codes_custom": custom_status_codes,
+        "counted_status_rule": _status_rule_label(settings.counted_status_codes, custom_status_codes),
+        "monthly_call_limit": settings.monthly_call_limit,
     }
 
 
 async def _dashboard_config(request: web.Request) -> web.Response:
     settings = _current_settings(request)
+    overrides = repository.get_config_overrides()
     return web.json_response({
-        "settings": _runtime_config_json(settings),
-        "overrides": repository.get_config_overrides(),
+        "settings": _runtime_config_json(settings, overrides),
+        "overrides": overrides,
+        "monthly_budget": _monthly_budget(
+            today=datetime.now(timezone.utc).date(),
+            used=repository.query_stats_month(
+                datetime.now(timezone.utc).strftime("%Y-%m"), settings.counted_status_codes
+            )["successful"] or 0,
+            daily_limit=settings.daily_call_limit,
+            monthly_limit=settings.monthly_call_limit,
+            include_suggestion=request.query.get("suggest") in {"1", "true", "yes"},
+        ),
+        "history": repository.get_config_history(),
     })
 
 
@@ -525,9 +693,9 @@ async def _handle(request: web.Request) -> web.StreamResponse:
     if not _is_beacon_path(request.path):
         return web.Response(status=404, text="Not found")
 
-    if settings.daily_call_limit and settings.daily_call_limit_blocking:
+    if settings.daily_call_limit is not None and settings.daily_call_limit_blocking:
         today = datetime.now(timezone.utc).date().isoformat()
-        if repository.query_billable_count_today(today) >= settings.daily_call_limit:
+        if repository.query_billable_count_today(today, settings.counted_status_codes) >= settings.daily_call_limit:
             _emit(
                 "request.blocked",
                 endpoint=_upstream_rel_url(request),

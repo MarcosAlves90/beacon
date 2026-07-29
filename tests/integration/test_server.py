@@ -126,6 +126,25 @@ class TestDashboard:
         assert response.headers["X-Frame-Options"] == "DENY"
         assert response.headers["X-Content-Type-Options"] == "nosniff"
         assert "default-src 'self'" in response.headers["Content-Security-Policy"]
+        html = await response.text()
+        assert 'id="settings-button"' in html
+        assert 'id="settings-modal"' in html
+        assert '<details id="config-panel">' not in html
+        assert 'aria-labelledby="settings-modal-title"' in html
+        assert "Suggest daily limit" in html
+        assert 'class="field sm:col-span-2 lg:col-span-3"><span>Counted HTTP status codes' in html
+        assert 'class="toggle sm:col-span-1 lg:col-span-1"><input id="limit-blocking"' in html
+        assert 'class="toggle sm:col-span-1 lg:col-span-1"><input id="debug"' in html
+        assert 'class="field sm:col-span-2 lg:col-span-3"><span>Debug directory' in html
+
+        script = await client.get("/dashboard/static/app.js")
+        assert script.status == 200
+        script_text = await script.text()
+        assert "<title>" in script_text
+        assert "aria-label=" in script_text
+        assert "showModal()" in script_text
+        assert "settingsModal.addEventListener(\"cancel\"" in script_text
+        assert "settingsPreviousFocus?.focus()" in script_text
 
     async def test_dashboard_data_is_allowlisted_and_filterable(self, aiohttp_client):
         today = _today()
@@ -156,6 +175,8 @@ class TestDashboard:
                 "upstream_url": "https://new-upstream.test/api",
                 "read_timeout": 45,
                 "daily_call_limit": 12,
+                "monthly_call_limit": 300,
+                "counted_status_codes": "201, 429",
                 "debug": True,
             },
         )
@@ -165,6 +186,10 @@ class TestDashboard:
         assert body["settings"]["read_timeout"] == 45
         assert body["settings"]["upstream_url"] == "https://new-upstream.test/api"
         assert body["settings"]["daily_call_limit"] == 12
+        assert body["settings"]["monthly_call_limit"] == 300
+        assert body["settings"]["counted_status_codes"] == [201, 429]
+        assert body["settings"]["counted_status_codes_custom"] is True
+        assert body["history"][0]["overrides"]["daily_call_limit"] == "12"
         assert body["settings"]["debug"] is True
         assert "bearer_token" not in json.dumps(body).lower()
         assert "BEACON_BEARER_TOKEN" not in json.dumps(body)
@@ -173,6 +198,8 @@ class TestDashboard:
             "upstream_url": "https://new-upstream.test/api",
             "read_timeout": "45",
             "daily_call_limit": "12",
+            "monthly_call_limit": "300",
+            "counted_status_codes": "[201, 429]",
             "debug": "true",
         }
 
@@ -186,6 +213,33 @@ class TestDashboard:
         assert response.status == 400
         assert server.repository.get_config_overrides() == {}
 
+    async def test_configuration_endpoint_rejects_negative_limits(self, aiohttp_client):
+        client = await aiohttp_client(_make_app(_settings(no_ui=False)))
+
+        response = await client.put(
+            "/dashboard/api/config", json={"daily_call_limit": -1, "monthly_call_limit": -1}
+        )
+
+        assert response.status == 400
+        assert server.repository.get_config_overrides() == {}
+
+    async def test_dashboard_reports_monthly_budget_and_explicit_status_rule(self, aiohttp_client):
+        today = _today()
+        repository.insert_call(f"{today}T10:00:00", "/v1/messages", "model", 1, 1, 10, 201)
+        repository.insert_call(f"{today}T11:00:00", "/v1/messages", "model", 1, 1, 10, 200)
+        app = _make_app(_settings(no_ui=False, daily_call_limit=5, monthly_call_limit=100,
+                                  counted_status_codes=(201,)))
+        client = await aiohttp_client(app)
+
+        response = await client.get("/dashboard/api")
+        body = await response.json()
+
+        assert response.status == 200
+        assert body["daily_limit"]["used"] == 1
+        assert body["counted_status_rule"] == "Explicit: 201"
+        assert body["monthly_budget"]["used"] == 1
+        assert body["monthly_budget"]["daily_limit_status"] == "exceeds_monthly_budget"
+
     async def test_clearing_override_returns_to_environment_default(self, aiohttp_client):
         app = _make_app(_settings(no_ui=False, read_timeout=600))
         client = await aiohttp_client(app)
@@ -195,6 +249,17 @@ class TestDashboard:
 
         assert response.status == 200
         assert (await response.json())["settings"]["read_timeout"] == 600
+
+    async def test_requested_daily_limit_suggestion_is_not_persisted(self, aiohttp_client):
+        app = _make_app(_settings(no_ui=False, daily_call_limit=3, monthly_call_limit=100))
+        client = await aiohttp_client(app)
+
+        response = await client.get("/dashboard/api/config?suggest=1")
+        body = await response.json()
+
+        assert response.status == 200
+        assert body["monthly_budget"]["suggested_daily_limit"] >= 1
+        assert body["settings"]["daily_call_limit"] == 3
 
 
 class TestNonApiBrowserRequests:

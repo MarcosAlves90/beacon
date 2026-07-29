@@ -85,22 +85,32 @@ Dashboard filters are passed as `view=recent|errors` and optional `q`, which mat
 | `BEACON_DB_PATH` | `beacon.db` | SQLite database path. |
 | `BEACON_READ_TIMEOUT` | `600` | Upstream read timeout in seconds. |
 | `BEACON_UI_REFRESH_INTERVAL` | `1.0` | Dashboard polling interval in seconds. |
-| `BEACON_DAILY_CALL_LIMIT` | — | Optional daily non-404 call limit. |
+| `BEACON_DAILY_CALL_LIMIT` | — | Optional daily successful-call limit; `0` explicitly blocks counted calls. |
+| `BEACON_MONTHLY_CALL_LIMIT` | — | Optional monthly successful-call budget. |
 | `BEACON_DAILY_CALL_LIMIT_BLOCKING` | `false` | Return HTTP 429 at the limit when `true`. |
 | `BEACON_DEBUG` | `false` | Write raw streamed responses to the debug directory. |
 | `BEACON_DEBUG_DIR` | `beacon-debug` | Directory for raw debug streams. |
 
 The dashboard can override the non-secret runtime settings `BEACON_UPSTREAM_URL`, `BEACON_READ_TIMEOUT`,
 `BEACON_UI_REFRESH_INTERVAL`, `BEACON_DAILY_CALL_LIMIT`,
-`BEACON_DAILY_CALL_LIMIT_BLOCKING`, `BEACON_DEBUG`, and `BEACON_DEBUG_DIR`.
+`BEACON_MONTHLY_CALL_LIMIT`, `BEACON_DAILY_CALL_LIMIT_BLOCKING`,
+`BEACON_DEBUG`, and `BEACON_DEBUG_DIR`. It can also replace the default HTTP
+2xx counted-status rule with an explicit comma-separated list. The dashboard
+shows whether the daily limit fits the monthly budget and can suggest a daily
+limit without applying it automatically.
 Environment values are the defaults; valid values saved from the dashboard are
 persisted in Beacon's SQLite database and take precedence until cleared. The
 bearer token remains environment-only and is never returned by
 `/dashboard/api/config`.
 
-Only upstream HTTP 2xx responses count toward daily usage. Failed responses and
-transport exceptions remain visible in the Calls and Errors views for diagnosis
-but do not consume the daily limit.
+Only upstream HTTP 2xx responses count toward daily usage by default. An
+explicit status-code list saved in the dashboard replaces that default. Failed
+responses and transport exceptions remain visible in the Calls and Errors views
+for diagnosis but do not consume the daily limit unless explicitly selected.
+The dashboard reports daily-limit validity, monthly-budget consistency, and
+current monthly usage separately. Monthly suggestions use the full monthly
+budget divided by calendar days; saved configuration changes are retained as
+timestamped history so prior limits are not mistaken for current values.
 
 ## Development
 

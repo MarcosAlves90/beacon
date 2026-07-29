@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import os
+import json
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_PATH = Path.cwd() / "beacon.db"
+
+
+def _counted_status_clause(
+    counted_status_codes: tuple[int, ...] | None,
+) -> tuple[str, list[int]]:
+    if counted_status_codes is None:
+        return "status >= 200 AND status < 300", []
+    if not counted_status_codes:
+        return "0", []
+    placeholders = ", ".join("?" for _ in counted_status_codes)
+    return f"status IN ({placeholders})", list(counted_status_codes)
 
 
 def _configured_db_path() -> Path:
@@ -34,6 +47,12 @@ CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);
 CREATE TABLE IF NOT EXISTS app_config (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_config_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    changed_at  TEXT NOT NULL,
+    overrides   TEXT NOT NULL
 );
 """
 
@@ -91,64 +110,101 @@ def update_config_overrides(values: dict[str, str | None]) -> None:
                        ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                     (key, value),
                 )
+        snapshot = conn.execute("SELECT key, value FROM app_config ORDER BY key").fetchall()
+        conn.execute(
+            "INSERT INTO app_config_history(changed_at, overrides) VALUES (?, ?)",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                json.dumps({row["key"]: row["value"] for row in snapshot}, sort_keys=True),
+            ),
+        )
 
 
-def query_stats_alltime() -> sqlite3.Row:
+def get_config_history(limit: int = 10) -> list[dict[str, object]]:
+    with _conn() as conn:
+        rows = conn.execute(
+            """SELECT changed_at, overrides FROM app_config_history
+               ORDER BY id DESC LIMIT ?""",
+            (max(1, min(limit, 100)),),
+        ).fetchall()
+        return [
+            {"changed_at": row["changed_at"], "overrides": json.loads(row["overrides"])}
+            for row in rows
+        ]
+
+
+def query_stats_alltime(
+    counted_status_codes: tuple[int, ...] | None = None,
+) -> sqlite3.Row:
+    status_clause, status_params = _counted_status_clause(counted_status_codes)
     with _conn() as conn:
         return conn.execute(
             """SELECT
                 COUNT(*)                                        AS total,
-                SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS successful,
+                SUM(CASE WHEN """ + status_clause + """ THEN 1 ELSE 0 END) AS successful,
                 SUM(input_tok)                                  AS total_in,
                 SUM(output_tok)                                 AS total_out,
                 AVG(duration_ms)                                AS avg_ms,
                 SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
-               FROM calls"""
+               FROM calls""",
+            status_params,
         ).fetchone()
 
 
-def query_stats_today(today_prefix: str) -> sqlite3.Row:
+def query_stats_today(
+    today_prefix: str,
+    counted_status_codes: tuple[int, ...] | None = None,
+) -> sqlite3.Row:
     """today_prefix e.g. '2026-06-28'"""
+    status_clause, status_params = _counted_status_clause(counted_status_codes)
     with _conn() as conn:
         return conn.execute(
             """SELECT
                 COUNT(*)                                        AS total,
-                SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS successful,
+                SUM(CASE WHEN """ + status_clause + """ THEN 1 ELSE 0 END) AS successful,
                 SUM(input_tok)                                  AS total_in,
                 SUM(output_tok)                                 AS total_out,
                 AVG(duration_ms)                                AS avg_ms,
                 SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
                FROM calls
                WHERE ts >= ?""",
-            (today_prefix + "T00:00:00",),
+            status_params + [today_prefix + "T00:00:00"],
         ).fetchone()
 
 
-def query_billable_count_today(today_prefix: str) -> int:
+def query_billable_count_today(
+    today_prefix: str,
+    counted_status_codes: tuple[int, ...] | None = None,
+) -> int:
     """Count today's successful upstream executions used by the daily limit."""
+    status_clause, status_params = _counted_status_clause(counted_status_codes)
     with _conn() as conn:
         row = conn.execute(
             """SELECT COUNT(*) AS cnt FROM calls
-               WHERE ts >= ? AND status >= 200 AND status < 300""",
-            (today_prefix + "T00:00:00",),
+               WHERE ts >= ? AND """ + status_clause,
+            [today_prefix + "T00:00:00"] + status_params,
         ).fetchone()
         return row["cnt"] or 0
 
 
-def query_stats_month(month_prefix: str) -> sqlite3.Row:
+def query_stats_month(
+    month_prefix: str,
+    counted_status_codes: tuple[int, ...] | None = None,
+) -> sqlite3.Row:
     """month_prefix e.g. '2026-07'"""
+    status_clause, status_params = _counted_status_clause(counted_status_codes)
     with _conn() as conn:
         return conn.execute(
             """SELECT
                 COUNT(*)                                        AS total,
-                SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END) AS successful,
+                SUM(CASE WHEN """ + status_clause + """ THEN 1 ELSE 0 END) AS successful,
                 SUM(input_tok)                                  AS total_in,
                 SUM(output_tok)                                 AS total_out,
                 AVG(duration_ms)                                AS avg_ms,
                 SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors
                FROM calls
                WHERE ts >= ?""",
-            (month_prefix + "-01T00:00:00",),
+            status_params + [month_prefix + "-01T00:00:00"],
         ).fetchone()
 
 
@@ -163,8 +219,12 @@ def query_calls_recent(limit: int = 25) -> list[sqlite3.Row]:
         ).fetchall()
 
 
-def query_usage_by_day(date_from: str) -> list[sqlite3.Row]:
+def query_usage_by_day(
+    date_from: str,
+    counted_status_codes: tuple[int, ...] | None = None,
+) -> list[sqlite3.Row]:
     """Return successful usage grouped by UTC calendar day."""
+    status_clause, status_params = _counted_status_clause(counted_status_codes)
     with _conn() as conn:
         return conn.execute(
             """SELECT substr(ts, 1, 10) AS day,
@@ -172,10 +232,10 @@ def query_usage_by_day(date_from: str) -> list[sqlite3.Row]:
                       SUM(input_tok) AS total_in,
                       SUM(output_tok) AS total_out
                FROM calls
-               WHERE ts >= ? AND status >= 200 AND status < 300
+               WHERE ts >= ? AND """ + status_clause + """
                GROUP BY substr(ts, 1, 10)
                ORDER BY day""",
-            (date_from + "T00:00:00",),
+            [date_from + "T00:00:00"] + status_params,
         ).fetchall()
 
 
