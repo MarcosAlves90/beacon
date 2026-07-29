@@ -134,7 +134,7 @@ class TestDashboard:
         assert "Suggest daily limit" in html
         assert 'class="field sm:col-span-2 lg:col-span-3"><span>Counted HTTP status codes' in html
         assert 'class="toggle sm:col-span-1 lg:col-span-1"><input id="limit-blocking"' in html
-        assert 'class="toggle sm:col-span-1 lg:col-span-1"><input id="debug"' in html
+        assert 'class="toggle sm:col-span-2 lg:col-span-2"><input id="debug"' in html
         assert 'class="field sm:col-span-2 lg:col-span-3"><span>Debug directory' in html
 
         script = await client.get("/dashboard/static/app.js")
