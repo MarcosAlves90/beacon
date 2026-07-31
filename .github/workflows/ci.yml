@@ -19,13 +19,21 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
+          cache: npm
 
-      - name: Build dashboard stylesheet
-        run: npm ci && npm run build:css
+      - name: Install locked runtime and test dependencies
+        run: |
+          python -m pip install -r requirements/runtime.lock.txt
+          python -m pip install --no-deps -e .
+          python -m pip install pytest>=8.0 pytest-asyncio>=0.24
 
-      - name: Install test dependencies
-        run: python -m pip install -r requirements/test.txt
+      - name: Verify dashboard assets
+        run: |
+          npm ci
+          npm run build:css
+          npm run check:js
+          git diff --exit-code -- src/beacon/web/static/styles.css
 
       - name: Compile Python sources
         run: python -m compileall -q src tests
@@ -33,11 +41,21 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+      - name: Build Python wheel
+        run: python -m pip wheel --no-deps --no-build-isolation . -w dist
+
+      - name: Smoke-test CLI
+        run: python -m beacon --help
+
       - name: Prepare Compose configuration
         run: cp .env.example .env
 
       - name: Validate Compose configuration
+        env:
+          BEACON_ACCESS_TOKEN: ci-test-token
         run: docker compose config --quiet
 
       - name: Build container image
+        env:
+          BEACON_ACCESS_TOKEN: ci-test-token
         run: docker compose build

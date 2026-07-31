@@ -1,69 +1,42 @@
 # Changelog
 
-All notable changes to Beacon are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+All notable changes to Beacon are documented here.
 
-## [Unreleased]
+## [3.0.0] - 2026-07-31
 
 ### Added
 
-- Added a local Tailwind CSS web dashboard with incremental JSON polling.
-- Added a traffic-light emoji favicon to the web dashboard.
-- Added persisted non-secret runtime configuration through the dashboard and
-  `/dashboard/api/config`, including configuration history.
-- Added monthly successful-call budgets, configurable counted HTTP status
-  codes, budget consistency reporting, and daily-limit suggestions.
+- Cupertino-inspired responsive dashboard with semantic design tokens, System/Light/Dark appearance, mobile navigation, command palette, keyboard shortcuts, request inspector, SVG icons, accessibility/reduced-motion handling, Usage, Diagnostics, Data and structured Settings views.
+- Dashboard SSE updates with snapshot/polling fallback.
+- Request IDs, methods, providers, stream flags, cache-token fields, byte counts, explicit outcomes/error types and estimated cost metadata.
+- Server-side traffic search/filtering and cursor pagination.
+- Daily/monthly token budgets, monthly estimated-cost budget, projections, local pricing configuration and alert thresholds.
+- Health/readiness endpoints, data retention, online SQLite backup/import APIs and configuration restore.
+- Remote-bind authentication, Host/Origin checks and optional upstream host allowlist.
+- Runtime dependency lock and dependency-free frontend build.
 
 ### Changed
 
-- Dashboard usage metrics and daily/monthly limits now count successful calls
-  matching the configured status-code rule; the default rule is HTTP 2xx.
-- Namespaced forwarded API traffic under `/beacon/` so unrelated browser paths
-  and alternate upstream API prefixes are not mistaken for Beacon calls.
-- Replaced the terminal Rich dashboard in local and Docker usage with the web UI.
-- Made the terminal dashboard timer-driven, keyboard-interactive, and resilient to refresh failures.
-- Added pause/resume, view switching, filtering, help, clear, and safe quit controls.
-- Added an opt-in Docker Compose `dashboard` profile with an attached TTY.
+- Reused a single process-wide `httpx.AsyncClient` instead of creating one per request.
+- Switched SQLite to WAL with a busy timeout and additive legacy schema migrations.
+- Made call-budget reservations atomic within one Beacon process.
+- Separated HTTP status from operational outcome; interrupted streams no longer synthesize HTTP 499.
+- Stream debug capture writes incrementally instead of buffering the full stream in RAM.
+- Normalized Anthropic/OpenAI-style usage metadata behind a provider-neutral adapter.
+- Split the server monolith into focused app, settings, budget, proxy, usage, dashboard, event and repository modules.
+- Docker runtime now uses a non-root user, read-only root filesystem, dropped capabilities and `no-new-privileges`.
+
+### Security
+
+- Non-loopback binds now require explicit `BEACON_ALLOW_REMOTE=true` plus `BEACON_ACCESS_TOKEN`.
+- The upstream bearer token remains environment-only and is never returned through persisted configuration APIs.
+- Enabling raw stream debug capture requires explicit confirmation.
+- Imported SQLite backups must contain Beacon tables and pass SQLite integrity validation.
 
 ## [2.0.0] - 2026-07-18
 
-### Added
-
-- Beacon identity as an agentic API bridge.
-- Standard `src/beacon/` package layout with unit and integration test directories.
-- English-only source, documentation, configuration examples, and changelog.
-- `pyproject.toml`, `python -m beacon`, and local runner scripts.
-- Docker Compose runtime with the `beacon_data` named volume.
-
-### Changed
-
-- Renamed all project-specific environment variables to the `BEACON_` prefix.
-- Renamed the image, service, volume, database, debug directory, and request ID header to Beacon names.
-- Moved runtime code to `src/beacon/` and tests to `tests/`.
-- Clean migration: old names and configuration aliases are not supported.
-
-## [1.1.0] - 2026-07-04
-
-### Added
-
-- `BEACON_DAILY_CALL_LIMIT_BLOCKING`: the daily limit can be blocking (HTTP 429) or informational.
-- `repository.query_billable_count_today`: counts billable calls and excludes 404 responses.
-- Unit and integration test suites using `pytest`, `pytest-asyncio`, and `pytest-aiohttp`.
-- Test dependency requirements and documented test strategy.
-
-### Changed
-
-- 404 responses no longer count toward the daily limit or dashboard counter.
-- README run and test commands were corrected and expanded.
+- Established the Beacon package layout, `/beacon/` forwarding namespace, SQLite persistence, browser dashboard, runtime configuration and Docker Compose deployment.
 
 ## [1.0.0] - 2026-06-01
 
-### Added
-
-- Async HTTP bridge using `aiohttp` and `httpx` with transparent SSE forwarding.
-- SQLite call logging isolated from the HTTP layer.
-- Rich dashboard with real-time today, month, and all-time statistics.
-- Progress bar when `BEACON_DAILY_CALL_LIMIT` is configured.
-- `--no-ui` mode for JSON logs on stdout.
-- `BEACON_DEBUG` for raw stream dumps under `beacon-debug/`.
-- Configurable `BEACON_READ_TIMEOUT`, defaulting to 600 seconds.
-- Cross-platform local runner with automatic virtualenv setup.
+- Initial async HTTP/SSE bridge, request metadata logging and local usage dashboard.

@@ -1,233 +1,390 @@
-const stats = document.querySelector("#stats");
-const charts = document.querySelector("#charts");
-const calls = document.querySelector("#calls");
-const filter = document.querySelector("#filter");
-const status = document.querySelector("#connection-status");
-const updatedAt = document.querySelector("#updated-at");
-const configForm = document.querySelector("#config-form");
-const configStatus = document.querySelector("#config-status");
-const budgetStatus = document.querySelector("#monthly-budget-status");
-const statusRule = document.querySelector("#active-status-rule");
-const limitHistory = document.querySelector("#limit-history");
-const settingsButton = document.querySelector("#settings-button");
-const settingsModal = document.querySelector("#settings-modal");
-const settingsClose = document.querySelector("#settings-close");
-let settingsPreviousFocus;
-let view = "recent";
-let timer;
+import { api } from "./api.js";
+import { lineChart } from "./charts.js";
+import { breakdownList, bytes, compact, definitionList, duration, escapeHtml, integer, localTime, metricCard, money, progress, statusClass } from "./components.js";
 
-function modalFocusableElements() {
-  return [...settingsModal.querySelectorAll('button, input, select, textarea, [href], [tabindex]:not([tabindex="-1"])')]
-    .filter((element) => !element.disabled && element.offsetParent !== null);
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => [...document.querySelectorAll(selector)];
+
+const state = {
+  page: "overview",
+  range: "7d",
+  metric: "calls",
+  snapshot: null,
+  config: null,
+  nextCursor: null,
+  traffic: [],
+  refreshTimer: null,
+  eventSource: null,
+  refreshInFlight: false,
+};
+
+const pageMeta = {
+  overview: ["Overview", "Live operational view of Beacon traffic."],
+  traffic: ["Traffic", "Search and inspect safe request metadata."],
+  usage: ["Usage", "Budgets, token accounting and local cost estimates."],
+  diagnostics: ["Diagnostics", "Health, tail latency and operational warnings."],
+  data: ["Data", "Retention, backup and local SQLite operations."],
+  settings: ["Settings", "Runtime configuration without exposing secrets."],
+};
+
+function setTheme(choice) {
+  localStorage.setItem("beacon-theme", choice);
+  document.documentElement.removeAttribute("data-theme");
+  if (choice === "light" || choice === "dark") document.documentElement.dataset.theme = choice;
+  $$("[data-theme-choice]").forEach((button) => button.classList.toggle("is-selected", button.dataset.themeChoice === choice));
+}
+setTheme(localStorage.getItem("beacon-theme") || "system");
+
+function navigate(page) {
+  if (!pageMeta[page]) return;
+  state.page = page;
+  $$(`[data-page-panel]`).forEach((panel) => panel.classList.toggle("is-active", panel.dataset.pagePanel === page));
+  $$(`[data-page]`).forEach((button) => button.classList.toggle("is-active", button.dataset.page === page));
+  $("#page-title").textContent = pageMeta[page][0];
+  $("#page-subtitle").textContent = pageMeta[page][1];
+  if (page === "settings") loadConfig().catch(showError);
+  if (page === "data") loadData().catch(showError);
+  if (page === "traffic") loadTraffic(false).catch(showError);
+  window.history.replaceState(null, "", `#${page}`);
 }
 
-function openSettings() {
-  settingsPreviousFocus = document.activeElement;
-  settingsModal.showModal();
-  settingsClose.focus();
+function showError(error) {
+  $("#connection-status").textContent = "Connection interrupted";
+  $("#connection-dot").className = "status-dot unavailable";
+  $("#updated-at").textContent = error.message;
 }
 
-function closeSettings() {
-  if (settingsModal.open) settingsModal.close();
-  settingsPreviousFocus?.focus();
-}
-
-settingsButton.addEventListener("click", openSettings);
-settingsClose.addEventListener("click", closeSettings);
-settingsModal.addEventListener("cancel", (event) => {
-  event.preventDefault();
-  closeSettings();
-});
-settingsModal.addEventListener("click", (event) => {
-  if (event.target === settingsModal) closeSettings();
-});
-settingsModal.addEventListener("keydown", (event) => {
-  if (event.key !== "Tab") return;
-  const focusable = modalFocusableElements();
-  if (!focusable.length) return;
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
-});
-
-const integer = (value) => Number(value || 0).toLocaleString();
-const duration = (value) => value ? `${integer(value)} ms` : "—";
-const safe = (value) => String(value ?? "—").replace(/[&<>"']/g, (char) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;", "'":"&#039;"}[char]));
-
-function statCard(label, value, detail = "") {
-  return `<article class="rounded-3xl border border-black/5 bg-white/80 p-5 shadow-[0_12px_40px_rgba(0,0,0,0.06)]"><p class="text-sm text-[#6e6e73]">${safe(label)}</p><p class="mt-3 text-3xl font-bold tracking-tight text-[#1d1d1f]">${safe(value)}</p><p class="mt-2 text-xs text-[#6e6e73]">${safe(detail)}</p></article>`;
-}
-
-function renderStats(data) {
-  const today = data.stats.today;
-  const all = data.stats.all_time;
-  const month = data.stats.month;
-  const limit = data.daily_limit.limit == null ? "No limit" : `${integer(data.daily_limit.used)} / ${integer(data.daily_limit.limit)}`;
-  stats.innerHTML = [
-    statCard("Successful today", integer(today.successful), `${integer(month.successful)} this month`),
-    statCard("Today’s tokens", `${integer(today.input_tokens + today.output_tokens)}`, `${integer(today.input_tokens)} in · ${integer(today.output_tokens)} out`),
-    statCard("Average duration", duration(today.average_ms), `${integer(today.errors)} failed attempts retained`),
-    statCard("Daily usage", limit, `${integer(all.successful)} successful all time`),
+function renderOverview(data) {
+  const stats = data.stats.range;
+  const success = stats.total ? (stats.successful / stats.total * 100).toFixed(1) : "—";
+  const totalTokens = stats.input_tokens + stats.cache_read_tokens + stats.cache_write_tokens + stats.output_tokens;
+  $("#overview-metrics").innerHTML = [
+    metricCard("Calls", integer(stats.total), `${integer(stats.successful)} successful · ${integer(stats.counted)} budget-counted`),
+    metricCard("Success rate", success === "—" ? "—" : `${success}%`, `${integer(stats.errors)} errors or interrupted`),
+    metricCard("p95 latency", duration(data.latency.p95), `p50 ${duration(data.latency.p50)} · p99 ${duration(data.latency.p99)}`),
+    metricCard("Tokens", compact(totalTokens), `${compact(stats.input_tokens)} input · ${compact(stats.cache_read_tokens + stats.cache_write_tokens)} cache · ${compact(stats.output_tokens)} output`),
   ].join("");
+
+  const formatter = state.metric === "cost" ? (value) => money(value) : state.metric === "latency" ? (value) => duration(value) : (value) => compact(value);
+  $("#activity-chart").innerHTML = lineChart(data.usage, state.metric, formatter);
+  $("#model-breakdown").innerHTML = breakdownList(data.breakdowns.models, "calls");
+  $("#endpoint-breakdown").innerHTML = breakdownList(data.breakdowns.endpoints, "calls");
+
+  const budget = data.monthly_budget;
+  const projection = budget.projection || {};
+  $("#budget-panel").innerHTML = `<div class="panel-header"><div><h2>Budget</h2><p>Current month in ${escapeHtml(data.reporting_timezone)}.</p></div></div>${progress("Calls", budget.used, budget.limit)}${progress("Tokens", data.token_budgets.monthly.used, data.token_budgets.monthly.limit, compact)}${progress("Estimated cost", data.cost_budget.used, data.cost_budget.limit, money)}<div class="budget-line"><span>Projected calls</span><strong>${integer(projection.projected || 0)}</strong></div>${projection.exhaustion_day ? `<p class="secondary-text">At the current pace, the call budget reaches 100% around ${escapeHtml(projection.exhaustion_day)}.</p>` : ""}`;
+
+  const alerts = data.alerts || [];
+  const strip = $("#alert-strip");
+  strip.hidden = !alerts.length;
+  strip.textContent = alerts.length ? alerts.map((alert) => alert.message).join(" · ") : "";
 }
 
-function barChart(title, description, values, colors, unit = "requests") {
-  const max = Math.max(...values.map(([, value]) => value), 1);
-  const width = 300;
-  const chartHeight = 136;
-  const barWidth = Math.min(34, 220 / Math.max(values.length, 1));
-  const gap = (width - values.length * barWidth) / (values.length + 1);
-  const bars = values.map(([label, value], index) => {
-    const height = value ? Math.max(4, (value / max) * 98) : 0;
-    const x = gap + index * (barWidth + gap);
-    const y = chartHeight - height - 24;
-    return `<rect x="${x}" y="${y}" width="${barWidth}" height="${height}" rx="10" fill="${colors[index % colors.length]}" opacity="0.9" aria-label="${safe(label)}: ${integer(value)} ${unit}"><title>${safe(label)}: ${integer(value)} ${unit}</title></rect><text x="${x + barWidth / 2}" y="${chartHeight - 5}" text-anchor="middle" fill="#6e6e73" font-size="11">${safe(label)}</text>`;
-  }).join("");
-  return `<article class="rounded-3xl border border-black/5 bg-white/80 p-5 shadow-[0_12px_40px_rgba(0,0,0,0.06)]"><div class="mb-4"><h2 class="font-semibold text-[#1d1d1f]">${safe(title)}</h2><p class="mt-1 text-xs text-[#6e6e73]">${safe(description)}</p></div><svg class="h-36 w-full" viewBox="0 0 ${width} ${chartHeight}" role="img" aria-label="${safe(title)}">${bars}</svg></article>`;
-}
-
-function renderCharts(data) {
-  const today = data.stats.today;
+function renderUsage(data) {
   const month = data.stats.month;
-  const all = data.stats.all_time;
-  const days = Array.from({ length: 7 }, (_, index) => {
-    const date = new Date(Date.now() - (6 - index) * 86400000).toISOString().slice(0, 10);
-    const row = data.usage.find((item) => item.day === date);
-    return [date.slice(5), row?.successful || 0];
-  });
-  charts.innerHTML = [
-    barChart("Successful usage", "UTC requests that returned HTTP 2xx", days, ["#007aff"]),
-    barChart("Usage range", "Successful requests by time range", [["Today", today.successful], ["Month", month.successful], ["All time", all.successful]], ["#34c759", "#007aff", "#5856d6"]),
-    barChart("Tokens today", "Input and output tokens from recorded calls", [["Input", today.input_tokens], ["Output", today.output_tokens]], ["#5ac8fa", "#34c759"], "tokens"),
+  $("#usage-budgets").innerHTML = [
+    metricCard("Daily calls", data.daily_limit.limit == null ? integer(data.daily_limit.used) : `${integer(data.daily_limit.used)} / ${integer(data.daily_limit.limit)}`, data.counted_status_rule),
+    metricCard("Monthly calls", data.monthly_budget.limit == null ? integer(data.monthly_budget.used) : `${integer(data.monthly_budget.used)} / ${integer(data.monthly_budget.limit)}`, `Projected ${integer(data.monthly_budget.projection?.projected || 0)}`),
+    metricCard("Monthly tokens", data.token_budgets.monthly.limit == null ? compact(data.token_budgets.monthly.used) : `${compact(data.token_budgets.monthly.used)} / ${compact(data.token_budgets.monthly.limit)}`, `${compact(month.cache_read_tokens)} cached read`),
+    metricCard("Estimated cost", money(data.cost_budget.used), data.cost_budget.limit == null ? "No cost budget" : `${money(data.cost_budget.limit)} budget`),
   ].join("");
+  $("#usage-chart").innerHTML = lineChart(data.usage, "calls", (value) => compact(value));
+  $("#cost-panel").innerHTML = `<div class="panel-header"><div><h2>Cost estimate</h2><p>Calculated only for models present in the local pricing table.</p></div></div>${progress("Monthly estimate", data.cost_budget.used, data.cost_budget.limit, money)}<div class="budget-line"><span>Input tokens</span><strong>${compact(month.input_tokens)}</strong></div><div class="budget-line"><span>Cache read</span><strong>${compact(month.cache_read_tokens)}</strong></div><div class="budget-line"><span>Cache write</span><strong>${compact(month.cache_write_tokens)}</strong></div><div class="budget-line"><span>Output tokens</span><strong>${compact(month.output_tokens)}</strong></div>`;
 }
 
-function renderCalls(items) {
-  if (!items.length) {
-    calls.innerHTML = '<tr><td colspan="6" class="px-5 py-12 text-center text-[#6e6e73]">No calls match this view.</td></tr>';
-    return;
-  }
-  calls.innerHTML = items.map((call) => {
-    const statusClass = call.status >= 400 ? "text-[#ff3b30]" : call.status >= 300 ? "text-[#ff9500]" : "text-[#34c759]";
-    return `<tr class="transition-colors hover:bg-black/[0.025]"><td class="whitespace-nowrap px-5 py-4 text-[#6e6e73]">${safe(call.timestamp.slice(0, 19).replace("T", " "))}</td><td class="px-5 py-4 font-medium text-[#1d1d1f]">${safe(call.endpoint)}</td><td class="px-5 py-4 text-[#6e6e73]">${safe(call.model)}</td><td class="whitespace-nowrap px-5 py-4 text-right text-[#6e6e73]">${integer(call.input_tokens)} in · ${integer(call.output_tokens)} out</td><td class="whitespace-nowrap px-5 py-4 text-right text-[#6e6e73]">${duration(call.duration_ms)}</td><td class="px-5 py-4 text-right font-semibold ${statusClass}">${safe(call.status)}</td></tr>`;
-  }).join("");
+function renderDiagnostics(data) {
+  const upstream = data.health.upstream;
+  $("#diagnostic-health").innerHTML = [
+    metricCard("Beacon", "Connected", "Dashboard and API process reachable"),
+    metricCard("Database", data.health.database === "healthy" ? "Healthy" : "Unavailable", "SQLite persistence"),
+    metricCard("Upstream", upstream.label, upstream.last_seen ? `Last traffic ${localTime(upstream.last_seen)}` : "No traffic observed"),
+    metricCard("Error rate", data.stats.range.total ? `${(data.stats.range.errors / data.stats.range.total * 100).toFixed(1)}%` : "—", `${integer(data.stats.range.errors)} problematic calls`),
+  ].join("");
+  $("#latency-panel").innerHTML = `<div class="panel-header"><div><h2>Tail latency</h2><p>Percentiles from the selected range.</p></div></div><dl class="definition-list">${definitionList([["p50", duration(data.latency.p50)], ["p95", duration(data.latency.p95)], ["p99", duration(data.latency.p99)]])}</dl>`;
+  const alerts = data.alerts || [];
+  $("#diagnostic-alerts").innerHTML = alerts.length ? `<div class="alert-list">${alerts.map((alert) => `<div class="alert-item"><strong>${escapeHtml(alert.type.replaceAll("_", " "))}</strong><span>${escapeHtml(alert.message)}</span></div>`).join("")}</div>` : '<p class="secondary-text">No active warnings for this view.</p>';
+  $("#runtime-details").innerHTML = definitionList([["Reporting timezone", data.reporting_timezone], ["Counted statuses", data.counted_status_rule], ["Last update", localTime(data.updated_at)], ["SSE updates", state.eventSource ? "Connected" : "Polling fallback"]]);
+}
+
+function updateHealth(data) {
+  const health = data.health.upstream;
+  $("#upstream-label").textContent = `Upstream ${health.state}`;
+  $("#upstream-pill .status-dot").className = `status-dot ${health.state}`;
+  $("#connection-status").textContent = "Connected";
+  $("#connection-dot").className = "status-dot healthy";
+  $("#updated-at").textContent = `Updated ${new Date(data.updated_at).toLocaleTimeString()}`;
 }
 
 async function refresh() {
+  if (state.refreshInFlight) return;
+  state.refreshInFlight = true;
   try {
-    const params = new URLSearchParams({ view });
-    if (filter.value.trim()) params.set("q", filter.value.trim());
-    const response = await fetch(`/dashboard/api?${params}`, { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
-    renderStats(data);
-    renderCharts(data);
-    renderCalls(data.calls);
-    status.textContent = "Connected";
-    status.className = "font-medium text-[#34c759]";
-    updatedAt.textContent = `Updated ${new Date(data.updated_at).toLocaleTimeString()}`;
-    clearTimeout(timer);
-    timer = setTimeout(refresh, Math.max(250, data.refresh_interval * 1000));
+    const data = await api.snapshot({ range: state.range });
+    state.snapshot = data;
+    renderOverview(data);
+    renderUsage(data);
+    renderDiagnostics(data);
+    updateHealth(data);
+    if (state.page === "traffic" && !$("#traffic-search").value && !$("#traffic-status").value && !$("#traffic-outcome").value && !$("#traffic-stream").value) {
+      state.traffic = data.calls;
+      state.nextCursor = data.next_cursor;
+      renderTraffic();
+    }
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = setTimeout(refresh, Math.max(2000, Number(data.refresh_interval || 5) * 1000));
   } catch (error) {
-    status.textContent = "Connection interrupted";
-    status.className = "font-medium text-[#ff3b30]";
-    updatedAt.textContent = error.message;
-    clearTimeout(timer);
-    timer = setTimeout(refresh, 2000);
+    showError(error);
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = setTimeout(refresh, 3000);
+  } finally {
+    state.refreshInFlight = false;
   }
 }
 
-function renderMonthlyBudget(budget) {
-  if (budget.limit == null) {
-    budgetStatus.textContent = "Daily limit: " + (budget.daily_limit_validation || "not configured") + " · Monthly budget: not configured · Current usage: not configured.";
-    budgetStatus.className = "mt-4 text-sm text-[#6e6e73]";
-    return;
-  }
-  const consistency = budget.monthly_budget_consistency === "consistent" ? "consistent" : budget.monthly_budget_consistency === "exceeds_monthly_budget" ? "exceeds the monthly budget" : "not configured";
-  const usage = budget.monthly_usage_status === "exceeded" ? "exceeded" : budget.monthly_usage_status === "at_limit" ? "at limit" : "within budget";
-  budgetStatus.textContent = `Daily limit: ${budget.daily_limit_validation} · Monthly budget: ${consistency} · Current usage: ${usage} (${integer(budget.used)} / ${integer(budget.limit)}) · ${budget.days_remaining} days remaining.`;
-  budgetStatus.className = `mt-4 text-sm ${budget.monthly_usage_status === "exceeded" ? "font-semibold text-[#ff3b30]" : "text-[#6e6e73]"}`;
-  if (budget.warning) budgetStatus.textContent += ` ${budget.warning}`;
-  if (budget.suggestion_explanation) budgetStatus.textContent += ` ${budget.suggestion_explanation}`;
+function trafficParams(cursor = null) {
+  return {
+    range: state.range,
+    q: $("#traffic-search").value.trim(),
+    status: $("#traffic-status").value,
+    outcome: $("#traffic-outcome").value,
+    stream: $("#traffic-stream").value,
+    cursor,
+  };
 }
 
-function renderLimitHistory(history) {
-  if (!history.length) {
-    limitHistory.innerHTML = '<li class="rounded-xl bg-black/[0.025] px-3 py-2">No previous saved limits.</li>';
+async function loadTraffic(append = false) {
+  const payload = await api.calls(trafficParams(append ? state.nextCursor : null));
+  state.traffic = append ? [...state.traffic, ...payload.calls] : payload.calls;
+  state.nextCursor = payload.next_cursor;
+  renderTraffic();
+}
+
+function renderTraffic() {
+  const rows = state.traffic;
+  $("#traffic-count").textContent = `${integer(rows.length)} loaded`;
+  $("#load-more").hidden = !state.nextCursor;
+  if (!rows.length) {
+    $("#calls-body").innerHTML = '<tr><td colspan="7" class="secondary-text" style="text-align:center;padding:34px">No calls match these filters.</td></tr>';
+    $("#calls-mobile").innerHTML = '<p class="secondary-text">No calls match these filters.</p>';
     return;
   }
-  limitHistory.innerHTML = history.slice(0, 6).map((entry) => {
-    const daily = entry.overrides.daily_call_limit ?? "No daily limit";
-    const monthly = entry.overrides.monthly_call_limit ?? "No monthly limit";
-    return `<li class="flex flex-wrap justify-between gap-2 rounded-xl bg-black/[0.025] px-3 py-2"><span>${safe(entry.changed_at.slice(0, 16).replace("T", " "))}</span><span>${safe(daily)} daily · ${safe(monthly)} monthly</span></li>`;
-  }).join("");
+  $("#calls-body").innerHTML = rows.map((call) => `<tr data-request-id="${escapeHtml(call.request_id)}" tabindex="0"><td>${escapeHtml(new Date(call.timestamp).toLocaleTimeString())}</td><td class="request-cell"><strong>${escapeHtml(call.method)} ${escapeHtml(call.endpoint)}</strong><small>${escapeHtml(call.request_id || "legacy")}${call.stream ? " · stream" : ""}${call.outcome !== "completed" ? ` · ${escapeHtml(call.outcome)}` : ""}</small></td><td>${escapeHtml(call.model || "—")}</td><td class="numeric">${integer(call.input_tokens + call.output_tokens)}</td><td class="numeric">${duration(call.duration_ms)}</td><td class="numeric status-code ${statusClass(call.status)}">${escapeHtml(call.status)}</td><td class="numeric">›</td></tr>`).join("");
+  $("#calls-mobile").innerHTML = rows.map((call) => `<button class="call-card" data-request-id="${escapeHtml(call.request_id)}"><div class="call-card-top"><strong>${escapeHtml(call.method)} ${escapeHtml(call.endpoint)}</strong><span class="status-code ${statusClass(call.status)}">${escapeHtml(call.status)}</span></div><div class="call-card-meta"><span>${escapeHtml(call.model || "unknown")}</span><span>${integer(call.input_tokens + call.output_tokens)} tok · ${duration(call.duration_ms)}</span></div></button>`).join("");
+}
+
+async function openRequest(requestId) {
+  if (!requestId) return;
+  const call = await api.call(requestId);
+  $("#request-dialog-title").textContent = `${call.method} ${call.endpoint}`;
+  $("#request-detail").innerHTML = `<div class="request-summary"><dl class="definition-list">${definitionList([["Request ID", call.request_id], ["Outcome", call.outcome], ["HTTP status", call.status], ["Started", localTime(call.timestamp)], ["Finished", localTime(call.finished_at)], ["Duration", duration(call.duration_ms)], ["Model", call.model || "Unknown"], ["Streaming", call.stream ? "Yes" : "No"], ["Error", call.error_type || "None"], ["Request size", bytes(call.request_bytes)], ["Response size", bytes(call.response_bytes)], ["Estimated cost", money(call.estimated_cost)]])}</dl><div class="token-grid"><div class="token-box"><span>Input</span><strong>${integer(call.input_tokens)}</strong></div><div class="token-box"><span>Cache read</span><strong>${integer(call.cache_read_tokens)}</strong></div><div class="token-box"><span>Cache write</span><strong>${integer(call.cache_write_tokens)}</strong></div><div class="token-box"><span>Output</span><strong>${integer(call.output_tokens)}</strong></div></div><button class="secondary-button" id="copy-request-id">Copy request ID</button></div>`;
+  $("#request-dialog").showModal();
+  $("#copy-request-id").addEventListener("click", async () => { await navigator.clipboard.writeText(call.request_id); $("#copy-request-id").textContent = "Copied"; });
+}
+
+function renderConfig(config) {
+  state.config = config;
+  const settings = config.settings;
+  $("#upstream-url").value = settings.upstream_url || "";
+  $("#read-timeout").value = settings.read_timeout;
+  $("#refresh-interval").value = settings.refresh_interval;
+  $("#daily-limit").value = settings.daily_call_limit ?? "";
+  $("#monthly-limit").value = settings.monthly_call_limit ?? "";
+  $("#daily-token-limit").value = settings.daily_token_limit ?? "";
+  $("#monthly-token-limit").value = settings.monthly_token_limit ?? "";
+  $("#monthly-cost-limit").value = settings.monthly_cost_limit ?? "";
+  $("#counted-status-codes").value = settings.counted_status_codes.join(", ");
+  $("#status-rule").textContent = settings.counted_status_rule;
+  $("#limit-blocking").checked = settings.daily_call_limit_blocking;
+  $("#debug").checked = settings.debug;
+  $("#debug-dir").value = settings.debug_dir;
+  $("#reporting-timezone").value = settings.reporting_timezone;
+  $("#retention-days").value = settings.retention_days ?? "";
+  $("#model-pricing").value = JSON.stringify(settings.model_pricing || {}, null, 2);
+  $("#alert-budget-threshold").value = settings.alert_budget_threshold;
+  $("#alert-error-rate-threshold").value = settings.alert_error_rate_threshold;
+  $("#alert-p95-ms").value = settings.alert_p95_ms;
+  renderBudgetStatus(config.monthly_budget);
+  renderHistory(config.history || []);
+}
+
+function renderBudgetStatus(budget) {
+  const parts = [];
+  if (budget.limit == null) parts.push("Monthly call budget is not configured.");
+  else parts.push(`${integer(budget.used)} of ${integer(budget.limit)} monthly calls used.`);
+  if (budget.monthly_budget_consistency === "exceeds_monthly_budget") parts.push("The daily limit can exceed the monthly budget.");
+  if (budget.warning) parts.push(budget.warning);
+  $("#budget-status").textContent = parts.join(" ");
+}
+
+function renderHistory(history) {
+  $("#config-history").innerHTML = history.length ? `<div class="history-list">${history.map((entry) => `<div class="history-entry"><time>${escapeHtml(localTime(entry.changed_at))}</time><div class="history-changes">${(entry.changes || []).length ? entry.changes.map((change) => `<div class="history-change"><strong>${escapeHtml(change.key)}</strong> <code>${escapeHtml(change.before ?? "default")}</code> → <code>${escapeHtml(change.after ?? "default")}</code></div>`).join("") : '<span class="secondary-text">Initial snapshot</span>'}</div><button class="secondary-button" data-restore-id="${entry.id}">Restore</button></div>`).join("")}</div>` : '<p class="secondary-text">No saved configuration changes yet.</p>';
 }
 
 async function loadConfig(suggest = false) {
-  const response = await fetch(`/dashboard/api/config${suggest ? "?suggest=1" : ""}`, { cache: "no-store" });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const { settings, monthly_budget: budget, history } = await response.json();
-  document.querySelector("#upstream-url").value = settings.upstream_url;
-  document.querySelector("#read-timeout").value = settings.read_timeout;
-  document.querySelector("#refresh-interval").value = settings.refresh_interval;
-  document.querySelector("#daily-limit").value = settings.daily_call_limit ?? "";
-  document.querySelector("#monthly-limit").value = settings.monthly_call_limit ?? "";
-  document.querySelector("#counted-status-codes").value = settings.counted_status_codes?.join(", ") ?? "";
-  statusRule.textContent = settings.counted_status_rule;
-  renderMonthlyBudget(budget);
-  renderLimitHistory(history);
-  if (suggest && budget.suggested_daily_limit != null) {
-    document.querySelector("#daily-limit").value = budget.suggested_daily_limit;
-    configStatus.textContent = `Suggested ${integer(budget.suggested_daily_limit)}; save to apply.`;
+  const config = await api.config(suggest);
+  renderConfig(config);
+  if (suggest && config.monthly_budget.suggested_daily_limit != null) {
+    $("#daily-limit").value = config.monthly_budget.suggested_daily_limit;
+    $("#config-status").textContent = `Suggested ${integer(config.monthly_budget.suggested_daily_limit)} per day; save to apply.`;
   }
-  document.querySelector("#limit-blocking").checked = settings.daily_call_limit_blocking;
-  document.querySelector("#debug").checked = settings.debug;
-  document.querySelector("#debug-dir").value = settings.debug_dir;
 }
 
-configForm.addEventListener("submit", async (event) => {
+function optionalNumber(selector) {
+  const value = $(selector).value.trim();
+  return value === "" ? null : Number(value);
+}
+
+async function confirmAction(title, message, dangerous = true) {
+  return new Promise((resolve) => {
+    const dialog = $("#confirm-dialog");
+    $("#confirm-title").textContent = title;
+    $("#confirm-message").textContent = message;
+    const accept = $("#confirm-accept");
+    accept.className = dangerous ? "danger-button" : "primary-button";
+    const cleanup = (value) => { accept.onclick = null; $("#confirm-cancel").onclick = null; dialog.close(); resolve(value); };
+    accept.onclick = () => cleanup(true);
+    $("#confirm-cancel").onclick = () => cleanup(false);
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); cleanup(false); }, { once: true });
+    dialog.showModal();
+  });
+}
+
+async function saveSettings(event) {
   event.preventDefault();
-  configStatus.textContent = "Saving…";
+  $("#config-status").textContent = "Saving…";
+  let pricing;
+  try { pricing = JSON.parse($("#model-pricing").value || "{}"); }
+  catch { $("#config-status").textContent = "Model pricing must be valid JSON."; return; }
+  const enablingDebug = $("#debug").checked && !state.config?.settings?.debug;
+  let confirmed = false;
+  if (enablingDebug) {
+    confirmed = await confirmAction("Enable debug capture?", "Raw streamed upstream content will be written to disk and may contain prompts, responses or other sensitive data.");
+    if (!confirmed) { $("#debug").checked = false; $("#config-status").textContent = "Debug capture remains off."; return; }
+  }
   const payload = {
-    upstream_url: document.querySelector("#upstream-url").value,
-    read_timeout: Number(document.querySelector("#read-timeout").value),
-    refresh_interval: Number(document.querySelector("#refresh-interval").value),
-    daily_call_limit: document.querySelector("#daily-limit").value ? Number(document.querySelector("#daily-limit").value) : null,
-    monthly_call_limit: document.querySelector("#monthly-limit").value ? Number(document.querySelector("#monthly-limit").value) : null,
-    counted_status_codes: document.querySelector("#counted-status-codes").value || null,
-    daily_call_limit_blocking: document.querySelector("#limit-blocking").checked,
-    debug: document.querySelector("#debug").checked,
-    debug_dir: document.querySelector("#debug-dir").value,
+    upstream_url: $("#upstream-url").value,
+    read_timeout: Number($("#read-timeout").value),
+    refresh_interval: Number($("#refresh-interval").value),
+    daily_call_limit: optionalNumber("#daily-limit"),
+    monthly_call_limit: optionalNumber("#monthly-limit"),
+    daily_token_limit: optionalNumber("#daily-token-limit"),
+    monthly_token_limit: optionalNumber("#monthly-token-limit"),
+    monthly_cost_limit: optionalNumber("#monthly-cost-limit"),
+    counted_status_codes: $("#counted-status-codes").value,
+    daily_call_limit_blocking: $("#limit-blocking").checked,
+    debug: $("#debug").checked,
+    debug_dir: $("#debug-dir").value,
+    reporting_timezone: $("#reporting-timezone").value,
+    retention_days: optionalNumber("#retention-days"),
+    model_pricing: pricing,
+    alert_budget_threshold: Number($("#alert-budget-threshold").value),
+    alert_error_rate_threshold: Number($("#alert-error-rate-threshold").value),
+    alert_p95_ms: Number($("#alert-p95-ms").value),
+    ...(confirmed ? { confirm_debug_capture: true } : {}),
   };
   try {
-    const response = await fetch("/dashboard/api/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    configStatus.textContent = "Saved";
-    await loadConfig();
+    const config = await api.saveConfig(payload);
+    renderConfig(config);
+    $("#config-status").textContent = "Saved";
     await refresh();
-  } catch (error) {
-    configStatus.textContent = error.message;
-  }
-});
+  } catch (error) { $("#config-status").textContent = error.message; }
+}
 
-document.querySelector("#suggest-daily-limit").addEventListener("click", () => {
-  loadConfig(true).catch((error) => { configStatus.textContent = error.message; });
-});
+async function loadData() {
+  const data = await api.data();
+  $("#data-details").innerHTML = definitionList([["Database size", bytes(data.database_size)], ["Retention", data.retention_days == null ? "Forever" : `${data.retention_days} days`], ["Storage engine", "SQLite · WAL"]]);
+}
 
-document.querySelectorAll(".tab").forEach((button) => button.addEventListener("click", () => {
-  view = button.dataset.view;
-  document.querySelectorAll(".tab").forEach((item) => item.className = "tab rounded-full px-4 py-2 text-sm font-semibold text-[#6e6e73] hover:bg-black/5");
-  button.className = "tab rounded-full bg-[#007aff] px-4 py-2 text-sm font-semibold text-white";
+async function deleteAllData() {
+  const confirmed = await confirmAction("Delete all recorded calls?", "This permanently removes traffic metadata. Runtime settings and configuration history are kept.");
+  if (!confirmed) return;
+  await api.deleteAll();
+  await Promise.all([refresh(), loadData()]);
+}
+
+const commands = [
+  ["Open Overview", "1", () => navigate("overview")],
+  ["Open Traffic", "2", () => navigate("traffic")],
+  ["Open Usage", "3", () => navigate("usage")],
+  ["Open Diagnostics", "4", () => navigate("diagnostics")],
+  ["Open Data", "5", () => navigate("data")],
+  ["Open Settings", "⌘,", () => navigate("settings")],
+  ["Refresh dashboard", "⌘R", () => refresh()],
+  ["Export database", "", () => { window.location.href = "/dashboard/api/data/export"; }],
+  ["Clear traffic filters", "", () => clearFilters()],
+];
+
+function renderCommands(query = "") {
+  const needle = query.trim().toLowerCase();
+  const matches = commands.filter(([label]) => label.toLowerCase().includes(needle));
+  $("#command-list").innerHTML = matches.map(([label, shortcut], index) => `<button class="command-item ${index === 0 ? "is-active" : ""}" data-command="${escapeHtml(label)}"><span>${escapeHtml(label)}</span><kbd>${escapeHtml(shortcut)}</kbd></button>`).join("") || '<p class="secondary-text" style="padding:12px">No matching commands.</p>';
+}
+
+function openCommand() {
+  $("#command-search").value = "";
+  renderCommands();
+  $("#command-dialog").showModal();
+  requestAnimationFrame(() => $("#command-search").focus());
+}
+
+function clearFilters() {
+  $("#traffic-search").value = "";
+  $("#traffic-status").value = "";
+  $("#traffic-outcome").value = "";
+  $("#traffic-stream").value = "";
+  loadTraffic(false).catch(showError);
+}
+
+function connectEvents() {
+  try {
+    const source = new EventSource("/dashboard/api/events");
+    state.eventSource = source;
+    source.addEventListener("update", () => { clearTimeout(state.refreshTimer); state.refreshTimer = setTimeout(refresh, 120); });
+    source.onerror = () => { state.eventSource = null; };
+  } catch { state.eventSource = null; }
+}
+
+$$(`[data-page]`).forEach((button) => button.addEventListener("click", () => navigate(button.dataset.page)));
+$("#refresh-button").addEventListener("click", refresh);
+$("#command-button").addEventListener("click", openCommand);
+$("#metric-segment").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-metric]"); if (!button) return;
+  state.metric = button.dataset.metric;
+  $$("#metric-segment button").forEach((item) => item.classList.toggle("is-selected", item === button));
+  if (state.snapshot) renderOverview(state.snapshot);
+});
+$("#range-switch").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-range]"); if (!button) return;
+  state.range = button.dataset.range;
+  $$("#range-switch button").forEach((item) => item.classList.toggle("is-selected", item === button));
   refresh();
-}));
-let filterDebounce;
-filter.addEventListener("input", () => { clearTimeout(filterDebounce); filterDebounce = setTimeout(refresh, 250); });
-loadConfig().catch((error) => { configStatus.textContent = error.message; });
+  if (state.page === "traffic") loadTraffic(false).catch(showError);
+});
+let searchTimer;
+["#traffic-search", "#traffic-status", "#traffic-outcome", "#traffic-stream"].forEach((selector) => $(selector).addEventListener(selector === "#traffic-search" ? "input" : "change", () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => loadTraffic(false).catch(showError), 220); }));
+$("#clear-filters").addEventListener("click", clearFilters);
+$("#load-more").addEventListener("click", () => loadTraffic(true).catch(showError));
+$("#settings-form").addEventListener("submit", saveSettings);
+$("#suggest-daily-limit").addEventListener("click", () => loadConfig(true).catch((error) => { $("#config-status").textContent = error.message; }));
+$$(`[data-theme-choice]`).forEach((button) => button.addEventListener("click", () => setTheme(button.dataset.themeChoice)));
+$("#config-history").addEventListener("click", async (event) => { const button = event.target.closest("[data-restore-id]"); if (!button) return; if (await confirmAction("Restore this configuration?", "Current non-secret overrides will be replaced by this historical snapshot.", false)) { renderConfig(await api.restoreConfig(button.dataset.restoreId)); await refresh(); } });
+$("#cleanup-data").addEventListener("click", async () => { const result = await api.cleanup(); $("#cleanup-data").textContent = `Deleted ${integer(result.deleted)}`; await Promise.all([refresh(), loadData()]); });
+$("#delete-data").addEventListener("click", () => deleteAllData().catch(showError));
+$("#import-file").addEventListener("change", () => { const file = $("#import-file").files[0]; $("#import-label").textContent = file?.name || "Choose a Beacon .db file"; $("#import-button").disabled = !file; });
+$("#import-button").addEventListener("click", async () => { const file = $("#import-file").files[0]; if (!file) return; if (!(await confirmAction("Import this database?", "The current Beacon database will be replaced by the selected validated backup."))) return; $("#import-button").disabled = true; try { await api.importDatabase(file); await Promise.all([refresh(), loadData(), loadConfig()]); $("#import-label").textContent = "Imported successfully"; } finally { $("#import-button").disabled = false; } });
+$("#request-dialog .dialog-close").addEventListener("click", () => $("#request-dialog").close());
+document.addEventListener("click", (event) => { const row = event.target.closest("[data-request-id]"); if (row) openRequest(row.dataset.requestId).catch(showError); });
+document.addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openCommand(); return; }
+  if ((event.metaKey || event.ctrlKey) && event.key === ",") { event.preventDefault(); navigate("settings"); return; }
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "r") { event.preventDefault(); refresh(); return; }
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && /^[1-5]$/.test(event.key)) { navigate(["overview", "traffic", "usage", "diagnostics", "data"][Number(event.key) - 1]); }
+  if (event.key === "Enter" && document.activeElement?.dataset?.requestId) openRequest(document.activeElement.dataset.requestId).catch(showError);
+});
+$("#command-search").addEventListener("input", (event) => renderCommands(event.target.value));
+$("#command-list").addEventListener("click", (event) => { const button = event.target.closest("[data-command]"); if (!button) return; const command = commands.find(([label]) => label === button.dataset.command); $("#command-dialog").close(); command?.[2](); });
+
+const initialPage = location.hash.slice(1);
+navigate(pageMeta[initialPage] ? initialPage : "overview");
+connectEvents();
 refresh();

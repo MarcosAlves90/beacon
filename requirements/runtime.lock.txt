@@ -1,0 +1,16 @@
+# Fully pinned runtime dependency set used by Docker and CI.
+aiohappyeyeballs==2.6.2
+aiosignal==1.4.0
+aiohttp==3.13.3
+anyio==4.13.0
+attrs==26.1.0
+certifi==2026.5.20
+frozenlist==1.8.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.17
+multidict==6.7.1
+propcache==0.5.2
+python-dotenv==1.2.2
+yarl==1.24.2

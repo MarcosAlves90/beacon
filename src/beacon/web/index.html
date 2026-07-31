@@ -1,98 +1,146 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Beacon dashboard</title>
-    <link rel="icon" href="/dashboard/static/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/dashboard/static/styles.css" />
-  </head>
-  <body class="min-h-screen bg-[#f5f5f7] text-[#1d1d1f]">
-    <main class="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-      <header class="mb-8 flex flex-wrap items-end justify-between gap-4">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f5f7">
+  <title>Beacon</title>
+  <link rel="icon" href="/dashboard/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/dashboard/static/styles.css">
+</head>
+<body>
+  <svg class="icon-sprite" aria-hidden="true">
+    <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-11h6V4h-6v5Z"/></symbol>
+    <symbol id="i-traffic" viewBox="0 0 24 24"><path d="M4 7h12l-3-3 1.4-1.4L20 8l-5.6 5.4L13 12l3-3H4V7Zm16 10H8l3 3-1.4 1.4L4 16l5.6-5.4L11 12l-3 3h12v2Z"/></symbol>
+    <symbol id="i-usage" viewBox="0 0 24 24"><path d="M4 20V10h3v10H4Zm6 0V4h3v16h-3Zm6 0v-7h3v7h-3Z"/></symbol>
+    <symbol id="i-diagnostics" viewBox="0 0 24 24"><path d="M11 4h2v4h-2V4Zm0 12h2v4h-2v-4ZM4 11h4v2H4v-2Zm12 0h4v2h-4v-2Zm-9.7-3.3 1.4-1.4 2.8 2.8-1.4 1.4-2.8-2.8Zm7.2 7.2 1.4-1.4 2.8 2.8-1.4 1.4-2.8-2.8Zm0-5.8 2.8-2.8 1.4 1.4-2.8 2.8-1.4-1.4Zm-7.2 7.2 2.8-2.8 1.4 1.4-2.8 2.8-1.4-1.4ZM12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6Z"/></symbol>
+    <symbol id="i-data" viewBox="0 0 24 24"><path d="M12 3c-4.4 0-8 1.3-8 3v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6c0-1.7-3.6-3-8-3Zm0 2c3.5 0 5.7.8 6 1-.3.2-2.5 1-6 1s-5.7-.8-6-1c.3-.2 2.5-1 6-1Zm0 14c-3.7 0-6-1-6-1v-3c1.5.7 3.6 1 6 1s4.5-.3 6-1v3s-2.3 1-6 1Zm0-5c-3.7 0-6-1-6-1v-3c1.5.7 3.6 1 6 1s4.5-.3 6-1v3s-2.3 1-6 1Z"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="m19.4 13 .1-1-.1-1 2-1.6-2-3.4-2.5 1a8 8 0 0 0-1.7-1L15 3h-4l-.4 3a8 8 0 0 0-1.7 1L6.4 6l-2 3.4 2 1.6-.1 1 .1 1-2 1.6 2 3.4 2.5-1a8 8 0 0 0 1.7 1l.4 3h4l.4-3a8 8 0 0 0 1.7-1l2.5 1 2-3.4-2-1.6ZM13 19h-2l-.3-2.4-.7-.3a6 6 0 0 1-1.3-.8l-.6-.5-2 .8-1-1.7 1.8-1.4-.1-.8a6 6 0 0 1 0-1.8l.1-.8-1.8-1.4 1-1.7 2 .8.6-.5a6 6 0 0 1 1.3-.8l.7-.3L11 5h2l.3 2.4.7.3a6 6 0 0 1 1.3.8l.6.5 2-.8 1 1.7-1.8 1.4.1.8a6 6 0 0 1 0 1.8l-.1.8 1.8 1.4-1 1.7-2-.8-.6.5a6 6 0 0 1-1.3.8l-.7.3L13 19Zm-1-10a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><path d="m20.7 19.3-4.5-4.5a7 7 0 1 0-1.4 1.4l4.5 4.5 1.4-1.4ZM5 11a6 6 0 1 1 12 0 6 6 0 0 1-12 0Z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M18.4 5.6A9 9 0 1 0 21 12h-2a7 7 0 1 1-2-4.9L14 10h7V3l-2.6 2.6Z"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6 1.4-1.4L17.8 12l-7.4 7.4L9 18Z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M11 3h2v10l3-3 1.4 1.4L12 16.8l-5.4-5.4L8 10l3 3V3ZM5 19h14v2H5v-2Z"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M11 21h2V11l3 3 1.4-1.4L12 7.2l-5.4 5.4L8 14l3-3v10ZM5 3h14v2H5V3Z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M8 3h8l1 2h4v2H3V5h4l1-2Zm-2 6h12l-1 12H7L6 9Zm3 2 .5 8h1L10 11H9Zm5 0-.5 8h1l.5-8h-1Z"/></symbol>
+    <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 7V5a3 3 0 1 0-3 3h2v8H6a3 3 0 1 0 3 3v-2h6v2a3 3 0 1 0 3-3h-2V8h2a3 3 0 1 0-3-3v2H9Zm-1-1H6a1 1 0 1 1 1-1v1Zm8 0V5a1 1 0 1 1 1 1h-1ZM8 18v1a1 1 0 1 1-1-1h1Zm8 0h1a1 1 0 1 1-1 1v-1ZM10 9h4v6h-4V9Z"/></symbol>
+  </svg>
+
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand"><span class="brand-mark"></span><span>Beacon</span></div>
+      <nav class="sidebar-nav">
+        <button class="nav-item is-active" data-page="overview"><svg><use href="#i-overview"/></svg><span>Overview</span><kbd>1</kbd></button>
+        <button class="nav-item" data-page="traffic"><svg><use href="#i-traffic"/></svg><span>Traffic</span><kbd>2</kbd></button>
+        <button class="nav-item" data-page="usage"><svg><use href="#i-usage"/></svg><span>Usage</span><kbd>3</kbd></button>
+        <button class="nav-item" data-page="diagnostics"><svg><use href="#i-diagnostics"/></svg><span>Diagnostics</span><kbd>4</kbd></button>
+        <button class="nav-item" data-page="data"><svg><use href="#i-data"/></svg><span>Data</span><kbd>5</kbd></button>
+      </nav>
+      <button class="nav-item settings-nav" data-page="settings"><svg><use href="#i-settings"/></svg><span>Settings</span><kbd>⌘,</kbd></button>
+    </aside>
+
+    <div class="workspace">
+      <header class="toolbar">
         <div>
-          <p class="mb-2 text-sm font-semibold uppercase tracking-[0.25em] text-[#6e6e73]">Beacon</p>
-          <h1 class="text-3xl font-bold tracking-tight sm:text-4xl">Request dashboard</h1>
-          <p class="mt-2 text-sm text-[#6e6e73]">Live usage, runtime controls, and upstream health.</p>
+          <h1 id="page-title">Overview</h1>
+          <p id="page-subtitle">Live operational view of Beacon traffic.</p>
         </div>
-        <div class="text-right text-xs text-[#6e6e73]">
-          <p id="connection-status" class="font-medium text-[#007aff]">Connecting…</p>
-          <p id="updated-at">Waiting for data</p>
+        <div class="toolbar-actions">
+          <div class="health-pill" id="upstream-pill"><span class="status-dot unknown"></span><span id="upstream-label">Upstream unknown</span></div>
+          <button id="command-button" class="toolbar-button" aria-label="Open command palette"><svg><use href="#i-command"/></svg><span>Command</span><kbd>⌘K</kbd></button>
+          <button id="refresh-button" class="icon-button" aria-label="Refresh"><svg><use href="#i-refresh"/></svg></button>
         </div>
       </header>
 
-      <section id="stats" class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-live="polite"></section>
+      <main id="main-content">
+        <section class="page is-active" data-page-panel="overview">
+          <div id="alert-strip" class="alert-strip" hidden></div>
+          <div class="metric-grid" id="overview-metrics"></div>
+          <div class="content-grid two-thirds">
+            <article class="panel chart-panel">
+              <div class="panel-header">
+                <div><h2>Activity</h2><p>Calls, tokens, latency and failures over time.</p></div>
+                <div class="segmented" id="metric-segment" aria-label="Chart metric">
+                  <button class="is-selected" data-metric="calls">Calls</button><button data-metric="tokens">Tokens</button><button data-metric="latency">Latency</button><button data-metric="errors">Errors</button><button data-metric="cost">Cost</button>
+                </div>
+              </div>
+              <div id="activity-chart" class="chart-area"></div>
+              <div class="range-switch" id="range-switch"><button data-range="1h">1h</button><button data-range="24h">24h</button><button class="is-selected" data-range="7d">7d</button><button data-range="30d">30d</button><button data-range="all">All</button></div>
+            </article>
+            <article class="panel" id="budget-panel"></article>
+          </div>
+          <div class="content-grid halves">
+            <article class="panel"><div class="panel-header"><div><h2>Models</h2><p>Highest traffic in the selected range.</p></div></div><div id="model-breakdown"></div></article>
+            <article class="panel"><div class="panel-header"><div><h2>Endpoints</h2><p>Most active upstream routes.</p></div></div><div id="endpoint-breakdown"></div></article>
+          </div>
+        </section>
 
-      <section id="charts" class="mt-8 grid gap-4 lg:grid-cols-3" aria-label="Usage charts"></section>
+        <section class="page" data-page-panel="traffic">
+          <div class="page-heading"><div><h2>Traffic</h2><p>Search and inspect request metadata without storing prompts or responses.</p></div><span id="traffic-count" class="secondary-text"></span></div>
+          <div class="filter-bar">
+            <label class="search-field"><svg><use href="#i-search"/></svg><input id="traffic-search" type="search" placeholder="Search endpoint, model, request ID…" autocomplete="off"></label>
+            <select id="traffic-status" aria-label="Status"><option value="">All status</option><option value="200">200</option><option value="400">400</option><option value="401">401</option><option value="429">429</option><option value="500">500</option><option value="502">502</option><option value="503">503</option></select>
+            <select id="traffic-outcome" aria-label="Outcome"><option value="">All outcomes</option><option value="completed">Completed</option><option value="transport_error">Transport error</option><option value="upstream_interrupted">Interrupted</option><option value="client_disconnected">Client disconnected</option><option value="blocked">Blocked</option></select>
+            <select id="traffic-stream" aria-label="Stream"><option value="">Any mode</option><option value="true">Streaming</option><option value="false">Non-streaming</option></select>
+            <button id="clear-filters" class="secondary-button">Clear</button>
+          </div>
+          <div class="table-shell desktop-table"><table><thead><tr><th>Time</th><th>Request</th><th>Model</th><th class="numeric">Tokens</th><th class="numeric">Duration</th><th class="numeric">HTTP</th><th></th></tr></thead><tbody id="calls-body"></tbody></table></div>
+          <div id="calls-mobile" class="mobile-call-list"></div>
+          <div class="load-more-row"><button id="load-more" class="secondary-button" hidden>Load more</button></div>
+        </section>
 
-      <button id="settings-button" class="fixed bottom-6 right-6 z-20 inline-flex h-12 w-12 items-center justify-center rounded-full border border-black/10 bg-white text-[#1d1d1f] shadow-[0_10px_30px_rgba(0,0,0,0.14)] transition hover:-translate-y-0.5 hover:bg-[#f5f5f7] focus:outline-none focus:ring-4 focus:ring-[#007aff]/25 sm:bottom-8 sm:right-8" type="button" aria-label="Open Beacon configuration" aria-haspopup="dialog" aria-controls="settings-modal">
-        <span aria-hidden="true" class="text-xl leading-none">⚙</span>
-      </button>
+        <section class="page" data-page-panel="usage">
+          <div class="page-heading"><div><h2>Usage</h2><p>Budgets are based on recorded metadata; costs are estimates from your local pricing table.</p></div></div>
+          <div id="usage-budgets" class="metric-grid"></div>
+          <div class="content-grid halves"><article class="panel"><div class="panel-header"><div><h2>30-day usage</h2><p>Calls grouped in the configured reporting timezone.</p></div></div><div id="usage-chart" class="chart-area"></div></article><article class="panel" id="cost-panel"></article></div>
+        </section>
 
-      <dialog id="settings-modal" class="settings-modal" aria-labelledby="settings-modal-title">
-        <div class="settings-card">
-          <div class="flex items-start justify-between gap-4 border-b border-black/5 px-5 py-4 sm:px-6">
-            <div>
-              <h2 id="settings-modal-title" class="text-lg font-semibold">Runtime configuration</h2>
-              <p class="mt-1 text-sm text-[#6e6e73]">Environment defaults, usage rules, and local budgets.</p>
-            </div>
-            <button id="settings-close" class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-black/[0.04] text-xl leading-none text-[#6e6e73] transition hover:bg-black/[0.08] hover:text-[#1d1d1f] focus:outline-none focus:ring-4 focus:ring-[#007aff]/20" type="button" aria-label="Close Beacon configuration">×</button>
-          </div>
-          <div class="settings-scroll px-5 py-5 sm:px-6">
-            <div class="mb-5 flex flex-wrap items-start justify-between gap-4">
-              <p class="text-sm text-[#6e6e73]">Saved values override environment defaults. The bearer token remains environment-only.</p>
-              <p id="active-status-rule" class="rounded-full bg-[#007aff]/10 px-3 py-1 text-xs font-semibold text-[#007aff]" role="status">Default: HTTP 2xx</p>
-            </div>
-        <form id="config-form" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <label class="field sm:col-span-2"><span>Upstream URL</span><input id="upstream-url" name="upstream_url" type="url" required /></label>
-          <label class="field"><span>Read timeout (seconds)</span><input id="read-timeout" name="read_timeout" type="number" min="1" step="1" required /></label>
-          <label class="field"><span>Dashboard refresh (seconds)</span><input id="refresh-interval" name="refresh_interval" type="number" min="0.25" step="0.25" required /></label>
-          <label class="field"><span>Daily successful-call limit</span><input id="daily-limit" name="daily_call_limit" type="number" min="0" step="1" placeholder="No limit" /></label>
-          <label class="field"><span>Monthly successful-call limit</span><input id="monthly-limit" name="monthly_call_limit" type="number" min="0" step="1" placeholder="No limit" /></label>
-          <label class="field sm:col-span-2 lg:col-span-3"><span>Counted HTTP status codes</span><input id="counted-status-codes" name="counted_status_codes" type="text" inputmode="numeric" placeholder="Default: 200-299" aria-describedby="status-codes-help" /><span id="status-codes-help" class="text-xs font-normal">Enter comma-separated codes to replace the default 2xx rule.</span></label>
-          <label class="toggle sm:col-span-1 lg:col-span-1"><input id="limit-blocking" name="daily_call_limit_blocking" type="checkbox" /><span>Block after daily limit</span></label>
-          <label class="toggle sm:col-span-2 lg:col-span-2"><input id="debug" name="debug" type="checkbox" /><span>Write streamed debug files</span></label>
-          <label class="field sm:col-span-2 lg:col-span-3"><span>Debug directory</span><input id="debug-dir" name="debug_dir" type="text" required /></label>
-          <div class="flex items-center gap-3 sm:col-span-2 lg:col-span-3">
-            <button class="rounded-full bg-[#007aff] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#006fe6] focus:outline-none focus:ring-4 focus:ring-[#007aff]/20" type="submit">Save configuration</button>
-            <button id="suggest-daily-limit" class="rounded-full border border-black/10 bg-white px-5 py-2.5 text-sm font-semibold text-[#1d1d1f] shadow-sm transition hover:bg-black/[0.025] focus:outline-none focus:ring-4 focus:ring-[#007aff]/20" type="button">Suggest daily limit</button>
-            <span id="config-status" class="text-sm text-[#6e6e73]" role="status" aria-live="polite"></span>
-          </div>
-        </form>
-            <p id="monthly-budget-status" class="mt-4 text-sm text-[#6e6e73]" role="status" aria-live="polite"></p>
-            <div class="mt-5 border-t border-black/5 pt-4">
-              <h3 class="text-sm font-semibold text-[#1d1d1f]">Previous saved limits</h3>
-              <ol id="limit-history" class="mt-2 grid gap-2 text-xs text-[#6e6e73]"></ol>
-            </div>
-          </div>
-        </div>
-      </dialog>
+        <section class="page" data-page-panel="diagnostics">
+          <div class="page-heading"><div><h2>Diagnostics</h2><p>Service health, tail latency and recent operational warnings.</p></div></div>
+          <div id="diagnostic-health" class="metric-grid"></div>
+          <div class="content-grid halves"><article class="panel" id="latency-panel"></article><article class="panel"><div class="panel-header"><div><h2>Alerts</h2><p>Local thresholds evaluated from the current view.</p></div></div><div id="diagnostic-alerts"></div></article></div>
+          <article class="panel"><div class="panel-header"><div><h2>Runtime</h2><p>Non-secret service state.</p></div></div><dl id="runtime-details" class="definition-list"></dl></article>
+        </section>
 
-      <section class="mt-8 rounded-3xl border border-black/5 bg-white/80 shadow-[0_12px_40px_rgba(0,0,0,0.06)]">
-        <div class="flex flex-wrap items-center justify-between gap-4 border-b border-black/5 p-5">
-          <div>
-            <h2 class="text-lg font-semibold">Calls</h2>
-            <p class="text-sm text-[#6e6e73]">Successful and failed requests, retained for diagnosis.</p>
+        <section class="page" data-page-panel="data">
+          <div class="page-heading"><div><h2>Data</h2><p>Beacon stores request metadata locally in SQLite. Raw bodies are never retained unless debug capture is explicitly enabled for streams.</p></div></div>
+          <div class="content-grid halves">
+            <article class="panel"><div class="panel-header"><div><h2>Storage</h2><p>Online backup and retention operations.</p></div></div><dl id="data-details" class="definition-list"></dl><div class="button-row"><a class="primary-button" href="/dashboard/api/data/export"><svg><use href="#i-download"/></svg>Export database</a><button id="cleanup-data" class="secondary-button">Run cleanup</button></div></article>
+            <article class="panel"><div class="panel-header"><div><h2>Import</h2><p>Replace the current database with a validated Beacon backup.</p></div></div><label class="file-picker"><svg><use href="#i-upload"/></svg><span id="import-label">Choose a Beacon .db file</span><input id="import-file" type="file" accept=".db,application/vnd.sqlite3"></label><button id="import-button" class="secondary-button" disabled>Import database</button></article>
           </div>
-          <div class="flex flex-wrap gap-2">
-            <button class="tab rounded-full bg-[#007aff] px-4 py-2 text-sm font-semibold text-white" data-view="recent">Recent</button>
-            <button class="tab rounded-full px-4 py-2 text-sm font-semibold text-[#6e6e73] hover:bg-black/5" data-view="errors">Errors</button>
-            <label class="flex items-center gap-2 rounded-full border border-black/10 bg-white px-3 py-2 text-sm text-[#6e6e73]">
-              <span aria-hidden="true">⌕</span>
-              <input id="filter" class="w-40 bg-transparent text-[#1d1d1f] outline-none placeholder:text-[#aeaeb2]" placeholder="Filter endpoint/model" />
-            </label>
-          </div>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full min-w-[760px] text-left text-sm">
-            <thead class="bg-black/[0.025] text-xs uppercase tracking-wider text-[#6e6e73]">
-              <tr><th class="px-5 py-3">Timestamp</th><th class="px-5 py-3">Endpoint</th><th class="px-5 py-3">Model</th><th class="px-5 py-3 text-right">Tokens</th><th class="px-5 py-3 text-right">Duration</th><th class="px-5 py-3 text-right">HTTP</th></tr>
-            </thead>
-            <tbody id="calls" class="divide-y divide-black/5"></tbody>
-          </table>
-        </div>
-      </section>
-    </main>
-    <script src="/dashboard/static/app.js" defer></script>
-  </body>
+          <article class="panel danger-zone"><div><h2>Danger zone</h2><p>Delete recorded call metadata while keeping runtime settings.</p></div><button id="delete-data" class="danger-button"><svg><use href="#i-trash"/></svg>Delete all calls</button></article>
+        </section>
+
+        <section class="page" data-page-panel="settings">
+          <div class="page-heading"><div><h2>Settings</h2><p>Environment values are defaults. Saved non-secret overrides apply immediately.</p></div><span id="config-status" role="status" aria-live="polite"></span></div>
+          <form id="settings-form">
+            <article class="settings-section"><div class="settings-copy"><h3>General</h3><p>Reporting, appearance and dashboard refresh.</p></div><div class="settings-fields"><label><span>Reporting timezone</span><input id="reporting-timezone" placeholder="UTC"></label><label><span>Refresh interval</span><div class="input-with-unit"><input id="refresh-interval" type="number" min="0.25" step="0.25"><span>sec</span></div></label><fieldset><legend>Appearance</legend><div class="segmented appearance-segment"><button type="button" data-theme-choice="system">System</button><button type="button" data-theme-choice="light">Light</button><button type="button" data-theme-choice="dark">Dark</button></div></fieldset></div></article>
+            <article class="settings-section"><div class="settings-copy"><h3>Connection</h3><p>Upstream traffic receives the bearer token from the environment only.</p></div><div class="settings-fields"><label class="wide"><span>Upstream URL</span><input id="upstream-url" type="url"></label><label><span>Read timeout</span><div class="input-with-unit"><input id="read-timeout" type="number" min="1"><span>sec</span></div></label><div class="setting-note wide"><strong>Authentication</strong><span>Bearer token configured through environment · never returned by Beacon</span></div></div></article>
+            <article class="settings-section"><div class="settings-copy"><h3>Usage & budgets</h3><p>Blocking checks existing usage before forwarding a new request.</p></div><div class="settings-fields"><label><span>Daily calls</span><input id="daily-limit" type="number" min="0" placeholder="No limit"></label><label><span>Monthly calls</span><input id="monthly-limit" type="number" min="0" placeholder="No limit"></label><label><span>Daily tokens</span><input id="daily-token-limit" type="number" min="0" placeholder="No limit"></label><label><span>Monthly tokens</span><input id="monthly-token-limit" type="number" min="0" placeholder="No limit"></label><label><span>Monthly estimated cost</span><div class="input-with-unit"><span>$</span><input id="monthly-cost-limit" type="number" min="0" step="0.01" placeholder="No limit"></div></label><label><span>Counted HTTP statuses</span><input id="counted-status-codes" placeholder="200, 201, …"></label><label class="switch-row wide"><span><strong>Block when a configured budget is reached</strong><small id="status-rule"></small></span><input id="limit-blocking" type="checkbox" role="switch"></label><div class="setting-note wide" id="budget-status"></div><button id="suggest-daily-limit" class="secondary-button" type="button">Suggest daily limit</button></div></article>
+            <article class="settings-section"><div class="settings-copy"><h3>Pricing</h3><p>Optional local estimates per million tokens. No provider pricing is fetched automatically.</p></div><div class="settings-fields"><label class="wide"><span>Model pricing JSON</span><textarea id="model-pricing" rows="7" spellcheck="false" placeholder='{"model":{"input_per_million":3,"output_per_million":15}}'></textarea></label></div></article>
+            <article class="settings-section"><div class="settings-copy"><h3>Diagnostics</h3><p>Thresholds drive local warnings. Raw stream capture may contain sensitive content.</p></div><div class="settings-fields"><label><span>Budget warning</span><div class="input-with-unit"><input id="alert-budget-threshold" type="number" min="0" max="100"><span>%</span></div></label><label><span>Error-rate warning</span><div class="input-with-unit"><input id="alert-error-rate-threshold" type="number" min="0" max="100"><span>%</span></div></label><label><span>p95 warning</span><div class="input-with-unit"><input id="alert-p95-ms" type="number" min="0"><span>ms</span></div></label><label class="switch-row wide warning-switch"><span><strong>Debug stream capture</strong><small>Stores raw upstream stream content locally. This may include prompts, responses or sensitive data.</small></span><input id="debug" type="checkbox" role="switch"></label><label class="wide"><span>Debug directory</span><input id="debug-dir"></label></div></article>
+            <article class="settings-section"><div class="settings-copy"><h3>Data retention</h3><p>Automatic cleanup runs periodically in UTC using call timestamps.</p></div><div class="settings-fields"><label><span>Retention</span><select id="retention-days"><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">1 year</option><option value="">Forever</option></select></label></div></article>
+            <div class="settings-save"><button class="primary-button" type="submit">Save changes</button></div>
+          </form>
+          <article class="panel"><div class="panel-header"><div><h2>Configuration history</h2><p>Changes are shown as diffs. Restoring creates a new history entry.</p></div></div><div id="config-history"></div></article>
+        </section>
+      </main>
+      <footer class="status-footer"><span><span id="connection-dot" class="status-dot healthy"></span><span id="connection-status">Connected</span></span><span id="updated-at">Waiting for data…</span></footer>
+    </div>
+  </div>
+
+  <nav class="bottom-nav" aria-label="Mobile navigation">
+    <button class="is-active" data-page="overview"><svg><use href="#i-overview"/></svg><span>Overview</span></button>
+    <button data-page="traffic"><svg><use href="#i-traffic"/></svg><span>Traffic</span></button>
+    <button data-page="usage"><svg><use href="#i-usage"/></svg><span>Usage</span></button>
+    <button data-page="diagnostics"><svg><use href="#i-diagnostics"/></svg><span>Diagnose</span></button>
+    <button data-page="settings"><svg><use href="#i-settings"/></svg><span>More</span></button>
+  </nav>
+
+  <dialog id="request-dialog" class="sheet-dialog"><div class="dialog-shell"><div class="dialog-header"><div><span class="eyebrow">Request inspector</span><h2 id="request-dialog-title">Request</h2></div><button class="icon-button dialog-close" aria-label="Close">×</button></div><div id="request-detail"></div></div></dialog>
+  <dialog id="command-dialog" class="command-dialog"><div class="command-shell"><label class="command-search"><svg><use href="#i-search"/></svg><input id="command-search" placeholder="Search commands…" autocomplete="off"></label><div id="command-list" class="command-list"></div></div></dialog>
+  <dialog id="confirm-dialog" class="confirm-dialog"><div class="confirm-shell"><h2 id="confirm-title">Confirm action</h2><p id="confirm-message"></p><div class="button-row"><button id="confirm-cancel" class="secondary-button">Cancel</button><button id="confirm-accept" class="danger-button">Continue</button></div></div></dialog>
+
+  <script type="module" src="/dashboard/static/app.js"></script>
+</body>
 </html>

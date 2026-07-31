@@ -1,21 +1,26 @@
-"""Integration tests for server._handle — daily limit blocking and 404 exclusion."""
+"""HTTP-level integration tests for Beacon using aiohttp's built-in test client."""
 
+from __future__ import annotations
+
+import asyncio
+import base64
 import json
-from contextlib import contextmanager
+import sqlite3
+from collections import deque
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, Mock, patch
+from pathlib import Path
 
 import httpx
 import pytest
-from aiohttp import web
+from aiohttp import FormData
 
-from beacon import server
-from beacon import repository
+from beacon import repository, server
 
 
 @pytest.fixture(autouse=True)
 def tmp_db(tmp_path, monkeypatch):
     monkeypatch.setattr(repository, "DB_PATH", tmp_path / "beacon-test.db")
+    monkeypatch.delenv("BEACON_DB_PATH", raising=False)
     repository.init()
 
 
@@ -26,7 +31,7 @@ def _today() -> str:
 def _settings(**kwargs) -> server.Settings:
     defaults = dict(
         upstream_url="http://upstream.test",
-        bearer_token="tok",
+        bearer_token="upstream-secret",
         host="127.0.0.1",
         port=9099,
         debug=False,
@@ -34,473 +39,415 @@ def _settings(**kwargs) -> server.Settings:
         daily_call_limit=None,
         daily_call_limit_blocking=False,
         refresh_interval=1.0,
+        reporting_timezone="UTC",
     )
     defaults.update(kwargs)
     return server.Settings(**defaults)
 
 
-def _make_app(settings: server.Settings) -> web.Application:
-    app = web.Application()
-    app["settings"] = settings
-    app["settings_ref"] = {"value": settings}
-    app.on_response_prepare.append(server._security_headers)
-    if not settings.no_ui:
-        app.router.add_get("/", server._dashboard_page)
-        app.router.add_get("/dashboard", server._dashboard_page)
-        app.router.add_get("/dashboard/api", server._dashboard_data)
-        app.router.add_get("/dashboard/api/config", server._dashboard_config)
-        app.router.add_put("/dashboard/api/config", server._dashboard_config_update)
-        app.router.add_static("/dashboard/static", server._WEB_DIR / "static")
-    app.router.add_route("*", "/{path_info:.*}", server._handle)
-    return app
+class FakeResponse:
+    def __init__(self, status=200, content=b'{"usage":{},"model":"provider-model"}', headers=None):
+        self.status_code = status
+        self.content = content
+        self.headers = httpx.Headers(headers or {"content-type": "application/json"})
 
 
-def test_sse_usage_tracker_accepts_generic_usage_events():
-    tracker = server._SSEUsageTracker()
+class FakeStreamResponse:
+    def __init__(self, chunks=None, *, status=200, error=None):
+        self.status_code = status
+        self.headers = httpx.Headers({"content-type": "text/event-stream"})
+        self._chunks = chunks or []
+        self._error = error
 
-    tracker.feed(
-        b'data: {"model":"provider-a-model","usage":{"input_tokens":7}}\n'
-        b'data: {"usage":{"output_tokens":3}}\n'
-    )
-    tracker.finish()
-
-    assert tracker.model == "provider-a-model"
-    assert tracker.input_tok == 7
-    assert tracker.output_tok == 3
-
-
-def test_incomplete_stream_status_is_not_billable():
-    assert server._recorded_stream_status(200, completed=False) == 499
-    assert server._recorded_stream_status(200, completed=True) == 200
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+        if self._error:
+            raise self._error
 
 
-@contextmanager
-def _mock_httpx_200():
-    """Patches httpx.AsyncClient so non-stream requests receive a plain 200."""
-    mock_resp = httpx.Response(
-        200,
-        content=b'{"usage":{},"model":"provider-model"}',
-        headers={"content-type": "application/json"},
-    )
-    mock_client = AsyncMock()
-    mock_client.request = AsyncMock(return_value=mock_resp)
-    with patch("httpx.AsyncClient") as mock_cls:
-        mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-        yield mock_client
+class StreamContext:
+    def __init__(self, response):
+        self.response = response
+
+    async def __aenter__(self):
+        return self.response
+
+    async def __aexit__(self, *_args):
+        return False
 
 
-@contextmanager
-def _mock_httpx_status(status: int):
-    mock_resp = httpx.Response(
-        status,
-        content=b'{"model":"provider-model","usage":{}}',
-        headers={"content-type": "application/json"},
-    )
-    mock_client = AsyncMock()
-    mock_client.request = AsyncMock(return_value=mock_resp)
-    with patch("httpx.AsyncClient") as mock_cls:
-        mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-        yield mock_client
+class FakeHttpClient:
+    def __init__(self, responses=None, stream_response=None, delay=0):
+        self.responses = deque(responses or [FakeResponse()])
+        self.stream_response = stream_response or FakeStreamResponse([b'data: {"usage":{"output_tokens":1}}\n'])
+        self.delay = delay
+        self.requests = []
+        self.stream_requests = []
+        self.closed = False
+
+    async def request(self, method, url, **kwargs):
+        self.requests.append((method, url, kwargs))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        item = self.responses[0] if len(self.responses) == 1 else self.responses.popleft()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def stream(self, method, url, **kwargs):
+        self.stream_requests.append((method, url, kwargs))
+        return StreamContext(self.stream_response)
+
+    async def aclose(self):
+        self.closed = True
 
 
-def _insert_billable(n: int) -> None:
-    today = _today()
-    for i in range(n):
+def _app(settings, fake=None, factory_counter=None):
+    fake = fake or FakeHttpClient()
+
+    def factory(**_kwargs):
+        if factory_counter is not None:
+            factory_counter.append(1)
+        return fake
+
+    app = server.create_app(settings, http_client_factory=factory)
+    return app, fake
+
+
+def _insert_billable(n: int):
+    for index in range(n):
         repository.insert_call(
-            f"{today}T{10 + i:02d}:00:00", "/v1/messages", "provider-model", 10, 5, 100, 200
+            f"{_today()}T{10 + index:02d}:00:00+00:00", "/v1/messages", "m", 10, 5, 100, 200,
+            request_id=f"seed-{index}", outcome="completed",
         )
 
 
 class TestDashboard:
-    async def test_serves_web_ui_without_terminal_dashboard(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings(no_ui=False)))
+    async def test_cupertino_dashboard_and_static_modules_are_served(self, aiohttp_client):
+        app, _ = _app(_settings(no_ui=False))
+        client = await aiohttp_client(app)
 
         response = await client.get("/")
+        html = await response.text()
 
         assert response.status == 200
-        assert "Request dashboard" in await response.text()
-        assert 'id="charts"' in await response.text()
+        assert 'class="sidebar"' in html
+        assert 'data-page-panel="traffic"' in html
+        assert 'data-page-panel="diagnostics"' in html
+        assert 'id="command-dialog"' in html
+        assert 'id="request-dialog"' in html
+        assert "Debug stream capture" in html
         assert response.headers["Cache-Control"] == "no-store"
         assert response.headers["X-Frame-Options"] == "DENY"
-        assert response.headers["X-Content-Type-Options"] == "nosniff"
         assert "default-src 'self'" in response.headers["Content-Security-Policy"]
-        html = await response.text()
-        assert 'id="settings-button"' in html
-        assert 'id="settings-modal"' in html
-        assert '<details id="config-panel">' not in html
-        assert 'aria-labelledby="settings-modal-title"' in html
-        assert 'rel="icon" href="/dashboard/static/favicon.svg"' in html
-        assert "Suggest daily limit" in html
-        assert 'class="field sm:col-span-2 lg:col-span-3"><span>Counted HTTP status codes' in html
-        assert 'class="toggle sm:col-span-1 lg:col-span-1"><input id="limit-blocking"' in html
-        assert 'class="toggle sm:col-span-2 lg:col-span-2"><input id="debug"' in html
-        assert 'class="field sm:col-span-2 lg:col-span-3"><span>Debug directory' in html
 
-        script = await client.get("/dashboard/static/app.js")
-        assert script.status == 200
-        script_text = await script.text()
+        for asset in ("app.js", "api.js", "components.js", "charts.js", "styles.css", "favicon.svg"):
+            assert (await client.get(f"/dashboard/static/{asset}")).status == 200
 
-        favicon = await client.get("/dashboard/static/favicon.svg")
-        assert favicon.status == 200
-        assert favicon.content_type == "image/svg+xml"
-        assert "🚦" in await favicon.text()
-        assert "<title>" in script_text
-        assert "aria-label=" in script_text
-        assert "showModal()" in script_text
-        assert "settingsModal.addEventListener(\"cancel\"" in script_text
-        assert "settingsPreviousFocus?.focus()" in script_text
+        css = await (await client.get("/dashboard/static/styles.css")).text()
+        app_js = await (await client.get("/dashboard/static/app.js")).text()
+        assert "--surface" in css
+        assert "prefers-color-scheme: dark" in css
+        assert "prefers-reduced-motion" in css
+        assert "new EventSource" in app_js
+        assert "data-theme-choice" in html
 
-    async def test_dashboard_data_is_allowlisted_and_filterable(self, aiohttp_client):
-        today = _today()
-        repository.insert_call(f"{today}T10:00:00", "/v1/messages", "visible-model", 10, 5, 100, 200)
-        repository.insert_call(f"{today}T11:00:00", "/v1/other", "other-model", 20, 3, 200, 500)
-        client = await aiohttp_client(_make_app(_settings(no_ui=False, daily_call_limit=10)))
-
-        response = await client.get("/dashboard/api?view=errors&q=other")
-        body = await response.json()
-
-        assert response.status == 200
-        assert body["daily_limit"] == {"used": 1, "limit": 10}
-        assert body["stats"]["today"]["successful"] == 1
-        assert body["usage"]
-        assert len(body["calls"]) == 1
-        assert body["calls"][0]["endpoint"] == "/v1/other"
-        assert "bearer" not in json.dumps(body).lower()
-
-    async def test_configuration_endpoint_excludes_secrets_and_persists_safe_values(
-        self, aiohttp_client
-    ):
-        app = _make_app(_settings(no_ui=False))
+    async def test_dashboard_snapshot_contains_health_latency_budgets_and_safe_calls(self, aiohttp_client):
+        repository.insert_call(
+            f"{_today()}T10:00:00+00:00", "/v1/messages", "visible-model", 10, 5, 100, 200,
+            request_id="visible", finished_at=f"{_today()}T10:00:00.100000+00:00", method="POST",
+        )
+        app, _ = _app(_settings(no_ui=False, daily_call_limit=10, monthly_call_limit=100))
         client = await aiohttp_client(app)
 
-        response = await client.put(
-            "/dashboard/api/config",
-            json={
-                "upstream_url": "https://new-upstream.test/api",
-                "read_timeout": 45,
-                "daily_call_limit": 12,
-                "monthly_call_limit": 300,
-                "counted_status_codes": "201, 429",
-                "debug": True,
-            },
-        )
-
-        assert response.status == 200
-        body = await response.json()
-        assert body["settings"]["read_timeout"] == 45
-        assert body["settings"]["upstream_url"] == "https://new-upstream.test/api"
-        assert body["settings"]["daily_call_limit"] == 12
-        assert body["settings"]["monthly_call_limit"] == 300
-        assert body["settings"]["counted_status_codes"] == [201, 429]
-        assert body["settings"]["counted_status_codes_custom"] is True
-        assert body["history"][0]["overrides"]["daily_call_limit"] == "12"
-        assert body["settings"]["debug"] is True
-        assert "bearer_token" not in json.dumps(body).lower()
-        assert "BEACON_BEARER_TOKEN" not in json.dumps(body)
-        assert app["settings_ref"]["value"].read_timeout == 45
-        assert server.repository.get_config_overrides() == {
-            "upstream_url": "https://new-upstream.test/api",
-            "read_timeout": "45",
-            "daily_call_limit": "12",
-            "monthly_call_limit": "300",
-            "counted_status_codes": "[201, 429]",
-            "debug": "true",
-        }
-
-    async def test_configuration_endpoint_rejects_secret_updates(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings(no_ui=False)))
-
-        response = await client.put(
-            "/dashboard/api/config", json={"bearer_token": "do-not-store"}
-        )
-
-        assert response.status == 400
-        assert server.repository.get_config_overrides() == {}
-
-    async def test_configuration_endpoint_rejects_negative_limits(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings(no_ui=False)))
-
-        response = await client.put(
-            "/dashboard/api/config", json={"daily_call_limit": -1, "monthly_call_limit": -1}
-        )
-
-        assert response.status == 400
-        assert server.repository.get_config_overrides() == {}
-
-    async def test_dashboard_reports_monthly_budget_and_explicit_status_rule(self, aiohttp_client):
-        today = _today()
-        repository.insert_call(f"{today}T10:00:00", "/v1/messages", "model", 1, 1, 10, 201)
-        repository.insert_call(f"{today}T11:00:00", "/v1/messages", "model", 1, 1, 10, 200)
-        app = _make_app(_settings(no_ui=False, daily_call_limit=5, monthly_call_limit=100,
-                                  counted_status_codes=(201,)))
-        client = await aiohttp_client(app)
-
-        response = await client.get("/dashboard/api")
+        response = await client.get("/dashboard/api?range=7d")
         body = await response.json()
 
         assert response.status == 200
         assert body["daily_limit"]["used"] == 1
-        assert body["counted_status_rule"] == "Explicit: 201"
-        assert body["monthly_budget"]["used"] == 1
-        assert body["monthly_budget"]["daily_limit_status"] == "exceeds_monthly_budget"
+        assert body["health"]["upstream"]["state"] == "healthy"
+        assert body["latency"]["p95"] == 100
+        assert body["breakdowns"]["models"][0]["name"] == "visible-model"
+        assert body["calls"][0]["request_id"] == "visible"
+        assert "bearer" not in json.dumps(body).lower()
 
-    async def test_clearing_override_returns_to_environment_default(self, aiohttp_client):
-        app = _make_app(_settings(no_ui=False, read_timeout=600))
+    async def test_calls_endpoint_searches_full_history_and_exposes_detail(self, aiohttp_client):
+        for index in range(70):
+            repository.insert_call(
+                f"{_today()}T10:{index % 60:02d}:00+00:00", f"/v1/{index}", "needle" if index == 1 else "other", 1, 1, 10, 200,
+                request_id=f"r-{index}", method="POST",
+            )
+        app, _ = _app(_settings(no_ui=False))
         client = await aiohttp_client(app)
 
-        await client.put("/dashboard/api/config", json={"read_timeout": 45})
-        response = await client.put("/dashboard/api/config", json={"read_timeout": None})
+        body = await (await client.get("/dashboard/api/calls?q=needle&range=all")).json()
+        assert [row["request_id"] for row in body["calls"]] == ["r-1"]
+        detail = await (await client.get("/dashboard/api/calls/r-1")).json()
+        assert detail["endpoint"] == "/v1/1"
+        assert set(detail).isdisjoint({"bearer_token", "body", "prompt", "response_body"})
 
-        assert response.status == 200
-        assert (await response.json())["settings"]["read_timeout"] == 600
-
-    async def test_requested_daily_limit_suggestion_is_not_persisted(self, aiohttp_client):
-        app = _make_app(_settings(no_ui=False, daily_call_limit=3, monthly_call_limit=100))
+    async def test_configuration_requires_debug_confirmation_and_never_accepts_secrets(self, aiohttp_client):
+        app, _ = _app(_settings(no_ui=False))
         client = await aiohttp_client(app)
 
-        response = await client.get("/dashboard/api/config?suggest=1")
+        assert (await client.put("/dashboard/api/config", json={"bearer_token": "nope"})).status == 400
+        response = await client.put("/dashboard/api/config", json={"debug": True})
+        assert response.status == 409
+        response = await client.put("/dashboard/api/config", json={"debug": True, "confirm_debug_capture": True, "daily_token_limit": 1000, "reporting_timezone": "America/Sao_Paulo"})
         body = await response.json()
-
         assert response.status == 200
-        assert body["monthly_budget"]["suggested_daily_limit"] >= 1
-        assert body["settings"]["daily_call_limit"] == 3
+        assert body["settings"]["debug"] is True
+        assert body["settings"]["daily_token_limit"] == 1000
+        assert body["settings"]["reporting_timezone"] == "America/Sao_Paulo"
+        assert "bearer" not in json.dumps(body).lower()
+
+    async def test_config_history_restore_is_auditable(self, aiohttp_client):
+        app, _ = _app(_settings(no_ui=False))
+        client = await aiohttp_client(app)
+        await client.put("/dashboard/api/config", json={"daily_call_limit": 5})
+        await client.put("/dashboard/api/config", json={"daily_call_limit": 3})
+        config = await (await client.get("/dashboard/api/config")).json()
+        old = config["history"][1]
+
+        restored = await (await client.post(f"/dashboard/api/config/restore/{old['id']}")).json()
+
+        assert restored["settings"]["daily_call_limit"] == 5
+        assert restored["history"][0]["overrides"]["daily_call_limit"] == "5"
+
+    async def test_health_and_ready_endpoints(self, aiohttp_client):
+        app, _ = _app(_settings())
+        client = await aiohttp_client(app)
+        assert (await client.get("/healthz")).status == 200
+        ready = await client.get("/readyz")
+        assert ready.status == 200
+        assert (await ready.json())["status"] == "ready"
 
 
-class TestNonApiBrowserRequests:
-    async def test_favicon_is_not_forwarded_or_recorded(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings()))
+class TestProxy:
+    async def test_persistent_http_client_is_created_once_and_reused(self, aiohttp_client):
+        created = []
+        fake = FakeHttpClient([FakeResponse(), FakeResponse()])
+        app, _ = _app(_settings(), fake, created)
+        client = await aiohttp_client(app)
 
-        with _mock_httpx_200() as mock_client:
-            response = await client.get("/favicon.ico")
+        first = await client.post("/beacon/v1/messages", json={"model": "request-model"})
+        second = await client.post("/beacon/v1/messages", json={"model": "request-model"})
 
-        assert response.status == 404
-        mock_client.request.assert_not_called()
-        assert repository.query_stats_alltime()["total"] == 0
+        assert first.status == second.status == 200
+        assert len(created) == 1
+        assert len(fake.requests) == 2
+        assert fake.requests[0][2]["headers"]["Authorization"] == "Bearer upstream-secret"
 
+    async def test_transport_error_retains_request_model_and_explicit_outcome(self, aiohttp_client):
+        fake = FakeHttpClient([httpx.ConnectError("offline")])
+        app, _ = _app(_settings(), fake)
+        client = await aiohttp_client(app)
 
-class TestUsageCounting:
-    async def test_failed_http_response_is_recorded_but_not_counted(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings()))
-
-        with _mock_httpx_status(503):
-            response = await client.post("/beacon/v1/messages", json={})
-
-        assert response.status == 503
-        assert repository.query_billable_count_today(_today()) == 0
-        assert repository.query_stats_alltime()["total"] == 1
-
-    async def test_transport_exception_is_not_counted(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings()))
-        mock_client = AsyncMock()
-        mock_client.request = AsyncMock(side_effect=httpx.ConnectError("offline"))
-        with patch("httpx.AsyncClient") as mock_cls:
-            mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-            response = await client.post("/beacon/v1/messages", json={})
+        response = await client.post("/beacon/v1/messages", json={"model": "request-model"})
+        row = repository.query_calls_recent(1)[0]
 
         assert response.status == 502
+        assert row["status"] == 502
+        assert row["outcome"] == "transport_error"
+        assert row["model"] == "request-model"
         assert repository.query_billable_count_today(_today()) == 0
-        assert repository.query_stats_alltime()["total"] == 1
 
-    async def test_failed_attempt_then_success_counts_once(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings()))
-        responses = [
-            httpx.Response(503, content=b"{}"),
-            httpx.Response(200, content=b'{"model":"provider-model","usage":{}}'),
-        ]
-        mock_client = AsyncMock()
-        mock_client.request = AsyncMock(side_effect=responses)
-        with patch("httpx.AsyncClient") as mock_cls:
-            mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-            first = await client.post("/beacon/v1/messages", json={})
-            second = await client.post("/beacon/v1/messages", json={})
+    async def test_openai_usage_cache_and_cost_metadata_are_normalized(self, aiohttp_client):
+        fake = FakeHttpClient([FakeResponse(content=b'{"model":"priced","usage":{"prompt_tokens":1000,"completion_tokens":500}}')])
+        settings = _settings(model_pricing={"priced": {"input_per_million": 2, "output_per_million": 4}})
+        app, _ = _app(settings, fake)
+        client = await aiohttp_client(app)
 
-        assert first.status == 503
-        assert second.status == 200
+        response = await client.post("/beacon/v1/responses", json={"model": "priced"})
+        row = repository.query_calls_recent(1)[0]
+
+        assert response.status == 200
+        assert row["input_tok"] == 1000
+        assert row["output_tok"] == 500
+        assert row["estimated_cost"] == pytest.approx(0.004)
+
+    async def test_incomplete_stream_preserves_http_status_and_records_outcome(self, aiohttp_client):
+        stream = FakeStreamResponse(
+            [b'data: {"model":"stream-model","usage":{"input_tokens":7,"output_tokens":2}}\n'],
+            error=httpx.ReadError("upstream dropped"),
+        )
+        app, _ = _app(_settings(), FakeHttpClient(stream_response=stream))
+        client = await aiohttp_client(app)
+
+        response = await client.post("/beacon/v1/messages", json={"model": "stream-model", "stream": True})
+        await response.read()
+        row = repository.query_calls_recent(1)[0]
+
+        assert response.status == 200
+        assert row["status"] == 200
+        assert row["outcome"] == "upstream_interrupted"
+        assert repository.query_billable_count_today(_today()) == 0
+
+    async def test_debug_stream_is_written_incrementally(self, aiohttp_client, tmp_path):
+        stream = FakeStreamResponse([b"data: first\n", b"data: second\n"])
+        settings = _settings(debug=True, debug_dir=tmp_path / "debug")
+        app, _ = _app(settings, FakeHttpClient(stream_response=stream))
+        client = await aiohttp_client(app)
+
+        response = await client.post("/beacon/v1/messages", json={"stream": True})
+        await response.read()
+        files = list((tmp_path / "debug").glob("*.txt"))
+
+        assert response.status == 200
+        assert len(files) == 1
+        assert files[0].read_bytes() == b"data: first\ndata: second\n"
+
+    async def test_prefix_is_removed_and_unknown_paths_never_hit_upstream(self, aiohttp_client):
+        app, fake = _app(_settings())
+        client = await aiohttp_client(app)
+        forwarded = await client.post("/beacon/chat/completions?provider=x", json={})
+        unknown = await client.get("/robots.txt")
+
+        assert forwarded.status == 200
+        assert fake.requests[0][1] == "http://upstream.test/chat/completions?provider=x"
+        assert unknown.status == 404
+        assert len(fake.requests) == 1
+
+
+class TestBudgets:
+    async def test_daily_budget_reservation_prevents_concurrent_overshoot(self, aiohttp_client):
+        fake = FakeHttpClient([FakeResponse(), FakeResponse()], delay=.05)
+        app, _ = _app(_settings(daily_call_limit=1, daily_call_limit_blocking=True), fake)
+        client = await aiohttp_client(app)
+
+        first, second = await asyncio.gather(
+            client.post("/beacon/v1/messages", json={"model": "m"}),
+            client.post("/beacon/v1/messages", json={"model": "m"}),
+        )
+
+        assert sorted([first.status, second.status]) == [200, 429]
         assert repository.query_billable_count_today(_today()) == 1
+        blocked = repository.query_calls(None, None, outcome="blocked")
+        assert len(blocked) == 1
 
-    async def test_incomplete_stream_is_recorded_but_not_counted(self, aiohttp_client):
-        class PartialResponse:
-            status_code = 200
-            headers = {"content-type": "text/event-stream"}
+    async def test_token_limit_blocks_once_existing_usage_reaches_limit(self, aiohttp_client):
+        repository.insert_call(
+            f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 6, 4, 10, 200,
+            request_id="seed", outcome="completed",
+        )
+        app, fake = _app(_settings(daily_token_limit=10, daily_call_limit_blocking=True))
+        client = await aiohttp_client(app)
 
-            async def aiter_bytes(self):
-                yield b'data: {"usage":{"output_tokens":2}}\n'
-                raise httpx.ReadError("upstream stream dropped")
+        response = await client.post("/beacon/v1/messages", json={"model": "m"})
 
-        class StreamContext:
-            async def __aenter__(self):
-                return PartialResponse()
+        assert response.status == 429
+        assert fake.requests == []
 
-            async def __aexit__(self, *_args):
-                return False
-
-        client_mock = Mock()
-        client_mock.stream.return_value = StreamContext()
-        client = await aiohttp_client(_make_app(_settings()))
-        with patch("httpx.AsyncClient") as client_cls:
-            client_cls.return_value.__aenter__ = AsyncMock(return_value=client_mock)
-            client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-            response = await client.post(
-                "/beacon/v1/messages", json={"stream": True}
-            )
-
-        assert response.status == 200
-        assert repository.query_billable_count_today(_today()) == 0
-        assert repository.query_calls_recent(1)[0]["status"] == 499
-
-    async def test_beacon_prefix_forwards_any_upstream_api_path(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings()))
-
-        with _mock_httpx_200() as mock_client:
-            response = await client.post("/beacon/chat/completions?provider=x", json={})
-
-        assert response.status == 200
-        assert mock_client.request.call_args.args[1] == "http://upstream.test/chat/completions?provider=x"
-
-    async def test_unknown_browser_path_is_not_forwarded_or_recorded(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings()))
-
-        with _mock_httpx_200() as mock_client:
-            response = await client.get("/robots.txt")
-
-        assert response.status == 404
-        mock_client.request.assert_not_called()
-        assert repository.query_stats_alltime()["total"] == 0
-
-    async def test_unprefixed_api_path_is_not_forwarded_or_recorded(self, aiohttp_client):
-        client = await aiohttp_client(_make_app(_settings()))
-
-        with _mock_httpx_200() as mock_client:
-            response = await client.post("/v1/messages", json={})
-
-        assert response.status == 404
-        mock_client.request.assert_not_called()
-        assert repository.query_stats_alltime()["total"] == 0
-
-
-class TestBlockingLimitEnforcement:
-    async def test_returns_429_when_limit_reached(self, aiohttp_client):
-        _insert_billable(3)
-        settings = _settings(daily_call_limit=3, daily_call_limit_blocking=True)
-        client = await aiohttp_client(_make_app(settings))
-
-        resp = await client.post("/beacon/v1/messages", json={"model": "provider-model", "messages": []})
-
-        assert resp.status == 429
-        body = await resp.json()
-        assert body["error"]["type"] == "rate_limit_error"
-        assert "3" in body["error"]["message"]
-
-    async def test_429_body_is_valid_json(self, aiohttp_client):
-        _insert_billable(5)
-        settings = _settings(daily_call_limit=5, daily_call_limit_blocking=True)
-        client = await aiohttp_client(_make_app(settings))
-
-        resp = await client.post("/beacon/v1/messages", json={})
-
-        assert resp.content_type == "application/json"
-        body = await resp.json()
-        assert "error" in body
-
-    async def test_passes_through_when_under_limit(self, aiohttp_client):
+    async def test_monthly_call_limit_blocks_when_reached(self, aiohttp_client):
         _insert_billable(2)
-        settings = _settings(daily_call_limit=5, daily_call_limit_blocking=True)
-        client = await aiohttp_client(_make_app(settings))
+        app, fake = _app(_settings(monthly_call_limit=2, daily_call_limit_blocking=True))
+        client = await aiohttp_client(app)
 
-        with _mock_httpx_200():
-            resp = await client.post(
-                "/beacon/v1/messages", json={"model": "provider-model", "messages": []}
-            )
+        response = await client.post("/beacon/v1/messages", json={"model": "m"})
 
-        assert resp.status == 200
+        assert response.status == 429
+        assert fake.requests == []
 
-    async def test_non_blocking_does_not_return_429_when_over_limit(self, aiohttp_client):
-        _insert_billable(10)
-        settings = _settings(daily_call_limit=3, daily_call_limit_blocking=False)
-        client = await aiohttp_client(_make_app(settings))
+    async def test_monthly_estimated_cost_limit_blocks_when_reached(self, aiohttp_client):
+        repository.insert_call(
+            f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 1, 1, 10, 200,
+            request_id="cost-seed", outcome="completed", estimated_cost=2.5,
+        )
+        app, fake = _app(_settings(monthly_cost_limit=2.5, daily_call_limit_blocking=True))
+        client = await aiohttp_client(app)
 
-        with _mock_httpx_200():
-            resp = await client.post(
-                "/beacon/v1/messages", json={"model": "provider-model", "messages": []}
-            )
+        response = await client.post("/beacon/v1/messages", json={"model": "m"})
 
-        assert resp.status == 200
+        assert response.status == 429
+        assert fake.requests == []
 
-    async def test_no_limit_configured_never_blocks(self, aiohttp_client):
-        _insert_billable(100)
-        settings = _settings(daily_call_limit=None, daily_call_limit_blocking=True)
-        client = await aiohttp_client(_make_app(settings))
-
-        with _mock_httpx_200():
-            resp = await client.post(
-                "/beacon/v1/messages", json={"model": "provider-model", "messages": []}
-            )
-
-        assert resp.status == 200
-
-    @pytest.mark.parametrize("upstream_url", ["http://provider-a.test", "https://provider-b.test"])
-    async def test_supports_multiple_configured_upstreams(self, aiohttp_client, upstream_url):
-        settings = _settings(upstream_url=upstream_url)
-        client = await aiohttp_client(_make_app(settings))
-
-        with _mock_httpx_200() as mock_client:
-            resp = await client.post(
-                "/beacon/v1/messages",
-                json={"model": "provider-model", "messages": []},
-                headers={"User-Agent": "generic-http-client/1.0"},
-            )
-
-        assert resp.status == 200
-        assert mock_client.request.call_args.args[1] == f"{upstream_url}/v1/messages"
-        assert mock_client.request.call_args.kwargs["headers"]["User-Agent"] == "generic-http-client/1.0"
+    async def test_non_blocking_mode_only_reports_budget(self, aiohttp_client):
+        _insert_billable(3)
+        app, fake = _app(_settings(daily_call_limit=1, daily_call_limit_blocking=False))
+        client = await aiohttp_client(app)
+        response = await client.post("/beacon/v1/messages", json={})
+        assert response.status == 200
+        assert len(fake.requests) == 1
 
 
-class Test404ExcludedFromLimit:
-    async def test_404s_do_not_count_toward_blocking_limit(self, aiohttp_client):
-        today = _today()
-        for i in range(3):
-            repository.insert_call(
-                f"{today}T1{i}:00:00", "/v1/messages", None, 0, 0, 50, 404
-            )
-        settings = _settings(daily_call_limit=3, daily_call_limit_blocking=True)
-        client = await aiohttp_client(_make_app(settings))
+class TestSecurity:
+    async def test_remote_bind_requires_inbound_authentication(self, aiohttp_client):
+        settings = _settings(host="0.0.0.0", allow_remote=True, access_token="local-secret", no_ui=False)
+        app, _ = _app(settings)
+        client = await aiohttp_client(app)
 
-        with _mock_httpx_200():
-            resp = await client.post(
-                "/beacon/v1/messages", json={"model": "provider-model", "messages": []}
-            )
+        unauthorized = await client.get("/")
+        credentials = base64.b64encode(b"beacon:local-secret").decode()
+        authorized = await client.get("/", headers={"Authorization": f"Basic {credentials}"})
+        health = await client.get("/healthz")
 
-        assert resp.status == 200
+        assert unauthorized.status == 401
+        assert authorized.status == 200
+        assert health.status == 200
 
-    async def test_mixed_404_and_success_only_successes_count(self, aiohttp_client):
-        today = _today()
-        repository.insert_call(f"{today}T10:00:00", "/v1/messages", "provider-model", 10, 5, 100, 200)
-        repository.insert_call(f"{today}T11:00:00", "/v1/messages", None, 0, 0, 50, 404)
-        repository.insert_call(f"{today}T12:00:00", "/v1/messages", None, 0, 0, 50, 404)
-        # 1 billable, limit=2 → should pass through
-        settings = _settings(daily_call_limit=2, daily_call_limit_blocking=True)
-        client = await aiohttp_client(_make_app(settings))
+    async def test_loopback_bind_rejects_foreign_host_header(self, aiohttp_client):
+        app, _ = _app(_settings(no_ui=False))
+        client = await aiohttp_client(app)
 
-        with _mock_httpx_200():
-            resp = await client.post(
-                "/beacon/v1/messages", json={"model": "provider-model", "messages": []}
-            )
+        response = await client.get("/", headers={"Host": "attacker.example"})
 
-        assert resp.status == 200
+        assert response.status == 421
 
-    async def test_limit_triggers_only_when_non_404_calls_reach_it(self, aiohttp_client):
-        today = _today()
-        repository.insert_call(f"{today}T10:00:00", "/v1/messages", "provider-model", 10, 5, 100, 200)
-        repository.insert_call(f"{today}T11:00:00", "/v1/messages", "provider-model", 10, 5, 100, 200)
-        repository.insert_call(f"{today}T12:00:00", "/v1/messages", None, 0, 0, 50, 404)
-        # 2 billable = limit → should block
-        settings = _settings(daily_call_limit=2, daily_call_limit_blocking=True)
-        client = await aiohttp_client(_make_app(settings))
+    async def test_cross_origin_admin_write_is_rejected(self, aiohttp_client):
+        app, _ = _app(_settings(no_ui=False))
+        client = await aiohttp_client(app)
+        response = await client.put(
+            "/dashboard/api/config",
+            json={"daily_call_limit": 3},
+            headers={"Origin": "https://attacker.example"},
+        )
+        assert response.status == 403
+        assert repository.get_config_overrides() == {}
 
-        resp = await client.post("/beacon/v1/messages", json={})
 
-        assert resp.status == 429
+class TestDataManagement:
+    async def test_online_export_is_valid_sqlite(self, aiohttp_client, tmp_path):
+        repository.insert_call(f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 1, 1, 10, 200, request_id="exported")
+        app, _ = _app(_settings(no_ui=False))
+        client = await aiohttp_client(app)
+
+        response = await client.get("/dashboard/api/data/export")
+        path = tmp_path / "export.db"
+        path.write_bytes(await response.read())
+        conn = sqlite3.connect(path)
+        try:
+            assert conn.execute("SELECT request_id FROM calls").fetchone()[0] == "exported"
+        finally:
+            conn.close()
+
+    async def test_import_replaces_database_and_reload_settings(self, aiohttp_client, tmp_path):
+        backup = tmp_path / "incoming.db"
+        repository.insert_call(f"{_today()}T10:00:00+00:00", "/old", "m", 1, 1, 10, 200, request_id="incoming")
+        repository.update_config_overrides({"daily_call_limit": "9"})
+        repository.backup_to(backup)
+        repository.delete_all_calls()
+        repository.update_config_overrides({"daily_call_limit": "2"})
+        app, _ = _app(_settings(no_ui=False, daily_call_limit=2))
+        client = await aiohttp_client(app)
+        form = FormData()
+        form.add_field("database", backup.read_bytes(), filename="incoming.db", content_type="application/vnd.sqlite3")
+
+        response = await client.post("/dashboard/api/data/import", data=form)
+
+        assert response.status == 200
+        assert repository.query_calls_recent(1)[0]["request_id"] == "incoming"
+        assert app[server._SETTINGS_REF_KEY]["value"].daily_call_limit == 9
+
+    async def test_retention_cleanup_and_delete_all(self, aiohttp_client):
+        repository.insert_call("2020-01-01T00:00:00+00:00", "/old", "m", 1, 1, 10, 200, request_id="old")
+        repository.insert_call(f"{_today()}T10:00:00+00:00", "/new", "m", 1, 1, 10, 200, request_id="new")
+        app, _ = _app(_settings(no_ui=False, retention_days=90))
+        client = await aiohttp_client(app)
+
+        cleanup = await (await client.post("/dashboard/api/data/cleanup")).json()
+        assert cleanup["deleted"] in {0, 1}  # startup retention may already have removed the old row
+        assert [row["request_id"] for row in repository.query_calls_recent()] == ["new"]
+        assert (await client.delete("/dashboard/api/data", json={"confirm": "wrong"})).status == 400
+        assert (await client.delete("/dashboard/api/data", json={"confirm": "DELETE"})).status == 200
+        assert repository.query_calls_recent() == []

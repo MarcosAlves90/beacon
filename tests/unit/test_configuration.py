@@ -146,3 +146,40 @@ def test_configuration_history_keeps_previous_snapshots():
     assert len(history) == 2
     assert history[0]["overrides"]["daily_call_limit"] == "3"
     assert history[1]["overrides"]["monthly_call_limit"] == "100"
+
+
+def test_counted_status_codes_can_be_configured_from_environment(monkeypatch):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test")
+    monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
+    monkeypatch.setenv("BEACON_COUNTED_STATUS_CODES", "200,201,429")
+    monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {})
+
+    settings = server._load_settings()
+
+    assert settings.counted_status_codes == (200, 201, 429)
+
+
+def test_upstream_allowlist_defaults_to_environment_host(monkeypatch):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test/v1")
+    monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
+    monkeypatch.delenv("BEACON_UPSTREAM_ALLOWLIST", raising=False)
+    monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {})
+
+    settings = server._load_settings()
+
+    assert settings.upstream_allowlist == ("upstream.test",)
+    with pytest.raises(ValueError):
+        server._serialize_runtime_override("upstream_url", "https://attacker.test", settings)
+    assert server._serialize_runtime_override("upstream_url", "https://upstream.test/other", settings) == "https://upstream.test/other"
+
+
+def test_upstream_url_rejects_embedded_credentials_or_query_secrets(monkeypatch):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test")
+    monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
+    monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {})
+    settings = server._load_settings()
+
+    with pytest.raises(ValueError):
+        server._serialize_runtime_override("upstream_url", "https://user:pass@upstream.test", settings)
+    with pytest.raises(ValueError):
+        server._serialize_runtime_override("upstream_url", "https://upstream.test?api_key=secret", settings)

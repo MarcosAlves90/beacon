@@ -1,174 +1,270 @@
 # Beacon
 
-[![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
-[![Tailwind CSS](https://img.shields.io/badge/UI-Tailwind_CSS-06B6D4?logo=tailwindcss&logoColor=white)](package.json)
-[![Version](https://img.shields.io/badge/version-2.0.0-4C1D95)](pyproject.toml)
+Beacon is a local control plane for compatible agentic API traffic. It proxies HTTP/SSE requests to one configured upstream, records safe request metadata in SQLite, enforces optional usage budgets, and exposes a Cupertino-inspired operational dashboard.
 
-Beacon is a local agentic API bridge. It forwards compatible HTTP and SSE requests to a configured upstream API, records safe call metadata in SQLite, and provides a browser dashboard for operational visibility.
+Version: **3.0.0**.
 
-## Highlights
+## What Beacon does
 
-- Explicit `/beacon/` routing for compatible API paths, including streaming responses.
-- Local Tailwind CSS dashboard with incremental JSON polling.
-- Dashboard includes a traffic-light emoji favicon.
-- Summary metrics, recent calls, error filtering, model/endpoint search, and daily call-limit visibility.
-- SQLite persistence with explicit export/import helpers.
-- Headless `--no-ui` mode for JSON logs.
-- Docker Compose runtime with loopback-only host publishing by default.
+- Proxies only `/beacon/*` traffic and strips the `/beacon` prefix upstream.
+- Reuses one process-wide `httpx.AsyncClient` for connection pooling.
+- Streams SSE without buffering the full upstream response in memory.
+- Persists metadata only by default: request ID, endpoint, model, tokens, latency, HTTP status, outcome, sizes, and estimated cost.
+- Separates HTTP status from operational outcome (`completed`, `blocked`, `transport_error`, `upstream_interrupted`, `client_disconnected`).
+- Enforces optional daily/monthly call, token, and estimated-cost budgets.
+- Provides live dashboard updates through SSE with snapshot/polling fallback.
+- Supports online SQLite export, retention cleanup, configuration history, restore, health/readiness endpoints, and request inspection.
+- Keeps the upstream bearer token environment-only; it is never persisted or returned by dashboard APIs.
 
 ## Quick start
 
-### Local
-
 ```bash
 cp .env.example .env
-# Edit .env and set BEACON_UPSTREAM_URL and BEACON_BEARER_TOKEN.
+# Set BEACON_UPSTREAM_URL and BEACON_BEARER_TOKEN.
 ./scripts/run-local.sh
 ```
 
-Open <http://127.0.0.1:9099/> to use the dashboard.
+Open `http://127.0.0.1:9099/`.
 
-Send a compatible request through Beacon:
+Proxy a request:
 
 ```bash
 curl http://127.0.0.1:9099/beacon/v1/messages \
-  -H "content-type: application/json" \
+  -H 'content-type: application/json' \
   -d '{"model":"provider-model","messages":[]}'
 ```
 
-The local runner creates `.venv`, installs Beacon in editable mode, and starts `python -m beacon`. Use `./scripts/run-local.sh --no-ui` for API-only operation with JSON logs on stdout.
-
-### Docker Compose
+Headless mode:
 
 ```bash
+./scripts/run-local.sh --no-ui
+```
+
+## Dashboard
+
+The UI is dependency-free HTML/CSS/ES modules. No frontend framework or runtime CDN is required.
+
+Sections:
+
+- **Overview** — calls, tokens, health, budget progress, trends, top models/endpoints.
+- **Traffic** — server-side search/filtering, cursor pagination, responsive mobile cards, request inspector.
+- **Usage** — call/token/cost budgets and historical usage.
+- **Diagnostics** — upstream state, p50/p95/p99 latency, warnings and runtime state.
+- **Data** — database size, online export/import, retention cleanup and call-history deletion.
+- **Settings** — connection, timezone, budgets, pricing, alert thresholds, debug capture and configuration history.
+
+Desktop shortcuts include `⌘/Ctrl+K` for the command palette, `⌘/Ctrl+,` for Settings, `1–5` for primary sections, and `Esc` for dialogs.
+
+Appearance defaults to the operating-system preference and supports explicit System/Light/Dark selection in the browser.
+
+## API routes
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/healthz` | Process liveness |
+| `GET` | `/readyz` | SQLite readiness |
+| `GET` | `/`, `/dashboard` | Dashboard shell |
+| `GET` | `/dashboard/api` | Current snapshot, health, budgets, trends, recent calls |
+| `GET` | `/dashboard/api/events` | Dashboard SSE event stream |
+| `GET` | `/dashboard/api/calls` | Filtered/cursor-paginated calls |
+| `GET` | `/dashboard/api/calls/{request_id}` | Request metadata detail |
+| `GET` | `/dashboard/api/config` | Non-secret runtime configuration/history |
+| `PUT` | `/dashboard/api/config` | Validate, persist, and apply runtime overrides |
+| `POST` | `/dashboard/api/config/restore/{history_id}` | Restore a prior configuration snapshot |
+| `GET` | `/dashboard/api/data` | Data status |
+| `POST` | `/dashboard/api/data/cleanup` | Apply retention immediately |
+| `GET` | `/dashboard/api/data/export` | Consistent online SQLite backup |
+| `POST` | `/dashboard/api/data/import` | Validate and replace data from a Beacon backup |
+| `DELETE` | `/dashboard/api/data` | Delete recorded calls after explicit confirmation |
+| `*` | `/beacon/*` | Forward compatible upstream traffic |
+
+## Configuration
+
+Required locally:
+
+| Variable | Default | Description |
+|---|---:|---|
+| `BEACON_UPSTREAM_URL` | — | HTTP/HTTPS upstream base URL |
+| `BEACON_BEARER_TOKEN` | — | Upstream bearer token; environment-only |
+| `BEACON_HOST` | `127.0.0.1` | Bind address |
+| `BEACON_PORT` | `9099` | Port |
+| `BEACON_DB_PATH` | `beacon.db` | SQLite database path |
+
+Runtime/usage controls:
+
+| Variable | Default | Description |
+|---|---:|---|
+| `BEACON_READ_TIMEOUT` | `600` | Upstream read timeout in seconds |
+| `BEACON_UI_REFRESH_INTERVAL` | `1.0` | Snapshot refresh interval/fallback |
+| `BEACON_REPORTING_TIMEZONE` | `UTC` | IANA timezone for daily/monthly reporting |
+| `BEACON_DAILY_CALL_LIMIT` | — | Optional daily call budget |
+| `BEACON_MONTHLY_CALL_LIMIT` | — | Optional monthly call budget |
+| `BEACON_DAILY_TOKEN_LIMIT` | — | Optional daily token budget |
+| `BEACON_MONTHLY_TOKEN_LIMIT` | — | Optional monthly token budget |
+| `BEACON_MONTHLY_COST_LIMIT` | — | Optional monthly estimated-cost budget |
+| `BEACON_DAILY_CALL_LIMIT_BLOCKING` | `false` | Enforce configured budgets with HTTP 429 |
+| `BEACON_COUNTED_STATUS_CODES` | HTTP 2xx | Comma-separated statuses that count as billable calls |
+| `BEACON_MODEL_PRICING` | `{}` | Local per-model pricing JSON; never fetched automatically |
+
+Data/diagnostics:
+
+| Variable | Default | Description |
+|---|---:|---|
+| `BEACON_RETENTION_DAYS` | `90` | Automatic call-metadata retention; blank disables |
+| `BEACON_DEBUG` | `false` | Capture raw streamed upstream bytes locally |
+| `BEACON_DEBUG_DIR` | `beacon-debug` | Debug capture directory |
+| `BEACON_ALERT_BUDGET_THRESHOLD` | `80` | Budget warning percent |
+| `BEACON_ALERT_ERROR_RATE_THRESHOLD` | `20` | Error-rate warning percent |
+| `BEACON_ALERT_P95_MS` | `10000` | p95 latency warning threshold |
+
+Pricing example:
+
+```json
+{
+  "provider-model": {
+    "input_per_million": 3,
+    "output_per_million": 15,
+    "cache_read_per_million": 0.3,
+    "cache_write_per_million": 3.75
+  }
+}
+```
+
+Estimated cost is advisory metadata, not provider billing data.
+
+## Security model
+
+Beacon is local-first.
+
+A loopback bind validates the incoming `Host` header. Administrative writes reject foreign `Origin` values.
+
+A non-loopback bind is rejected unless both conditions are true:
+
+```env
+BEACON_ALLOW_REMOTE=true
+BEACON_ACCESS_TOKEN=<strong-random-secret>
+```
+
+Non-loopback traffic then requires either:
+
+```http
+Authorization: Bearer <BEACON_ACCESS_TOKEN>
+```
+
+or HTTP Basic authentication with username `beacon` and the access token as password. `/healthz` and `/readyz` remain unauthenticated for runtime health checks.
+
+`BEACON_UPSTREAM_ALLOWLIST` restricts which hosts can be selected at startup or through runtime configuration. When it is blank, Beacon defaults the allowlist to the hostname in `BEACON_UPSTREAM_URL`; changing to another host therefore requires an explicit environment-level allowlist. This reduces the risk of redirecting the environment-only upstream bearer token to an unintended host.
+
+Debug stream capture is disabled by default and requires explicit confirmation through the dashboard because raw streams may contain prompts, responses, or other sensitive content.
+
+## SQLite and data lifecycle
+
+Beacon uses SQLite with WAL mode, `synchronous=NORMAL`, a 5-second busy timeout, and short-lived repository connections. Existing 2.x databases are migrated additively with `ALTER TABLE`; recorded calls are retained.
+
+Create a consistent backup while Beacon is running:
+
+```bash
+python -m beacon export beacon-export.db
+# or
+./scripts/export-beacon-data.sh beacon-export.db
+```
+
+Import through the dashboard while the process is running, or stop Beacon before replacing the database through the CLI:
+
+```bash
+python -m beacon import beacon-export.db
+```
+
+Run retention manually:
+
+```bash
+python -m beacon cleanup --days 90
+```
+
+Exports contain operational metadata and should be treated as sensitive.
+
+## Docker Compose
+
+Create the persistent volume and configuration:
+
+```bash
+docker volume create beacon_data
 cp .env.example .env
-# Edit .env and set BEACON_UPSTREAM_URL and BEACON_BEARER_TOKEN.
+```
+
+Set the upstream values and generate an inbound secret because the process must bind `0.0.0.0` inside the container:
+
+```bash
+openssl rand -hex 24
+# Put the result in BEACON_ACCESS_TOKEN in .env.
+```
+
+Then:
+
+```bash
 docker compose up --build -d
 docker compose logs -f beacon
 ```
 
-Open <http://127.0.0.1:9099/>. The default service serves both the dashboard and the upstream-compatible API. The host port is bound to loopback; the container itself listens on `0.0.0.0`.
+The published host port remains loopback-only. The container runs as a non-root user, drops Linux capabilities, enables `no-new-privileges`, uses a read-only root filesystem, and writes only to `/app/data` plus a temporary `/tmp` filesystem.
 
-The SQLite database lives in the external `beacon_data` volume and survives `docker compose down`. On a new machine, create it once before starting:
+## Architecture
 
-```bash
-docker volume create beacon_data
+```text
+browser
+  │
+  ├─ snapshot/SSE ──> dashboard routes ──> repository ──> SQLite/WAL
+  │
+client ──> /beacon/* ──> proxy ──> shared httpx client ──> upstream
+                       │
+                       ├─ budget guard
+                       ├─ usage/cost normalization
+                       ├─ metadata persistence
+                       └─ event bus ──> dashboard SSE
 ```
 
-Do not use `docker volume rm beacon_data` or `docker compose down -v` when the data must be preserved.
+Runtime modules are intentionally small and explicit:
 
-## Routing and metrics
-
-Only `/beacon/` paths are forwarded to the configured upstream and recorded as calls. Beacon removes that prefix before forwarding, so `/beacon/v1/messages` reaches the upstream as `/v1/messages`. Browser discovery requests, unprefixed API paths, and unknown paths return locally and do not affect metrics or the daily limit.
-
-The web dashboard uses these local routes:
-
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/` | Dashboard HTML |
-| `GET` | `/dashboard` | Dashboard HTML alias |
-| `GET` | `/dashboard/api` | Metrics and recent calls JSON |
-| `GET` | `/dashboard/api/config` | Current non-secret runtime settings, budget status, and configuration history |
-| `PUT` | `/dashboard/api/config` | Persist and apply non-secret runtime setting overrides |
-| `GET` | `/dashboard/static/*` | Bundled UI assets, including CSS, JavaScript, and the traffic-light emoji favicon |
-| `*` | `/beacon/*` | Forwarded upstream-compatible API traffic |
-
-Dashboard filters are passed as `view=recent|errors` and optional `q`, which matches endpoint and model values.
-
-## Configuration
-
-| Variable | Default | Description |
-|---|---:|---|
-| `BEACON_UPSTREAM_URL` | — | Base URL of the compatible upstream API. Required. |
-| `BEACON_BEARER_TOKEN` | — | Upstream token. Required; never logged. |
-| `BEACON_HOST` | `127.0.0.1` | Listener bind address. |
-| `BEACON_PORT` | `9099` | Listener port. |
-| `BEACON_DB_PATH` | `beacon.db` | SQLite database path. |
-| `BEACON_READ_TIMEOUT` | `600` | Upstream read timeout in seconds. |
-| `BEACON_UI_REFRESH_INTERVAL` | `1.0` | Dashboard polling interval in seconds. |
-| `BEACON_DAILY_CALL_LIMIT` | — | Optional daily successful-call limit; `0` explicitly blocks counted calls. |
-| `BEACON_MONTHLY_CALL_LIMIT` | — | Optional monthly successful-call budget. |
-| `BEACON_DAILY_CALL_LIMIT_BLOCKING` | `false` | Return HTTP 429 at the limit when `true`. |
-| `BEACON_DEBUG` | `false` | Write raw streamed responses to the debug directory. |
-| `BEACON_DEBUG_DIR` | `beacon-debug` | Directory for raw debug streams. |
-
-The dashboard can override the non-secret runtime settings `BEACON_UPSTREAM_URL`, `BEACON_READ_TIMEOUT`,
-`BEACON_UI_REFRESH_INTERVAL`, `BEACON_DAILY_CALL_LIMIT`,
-`BEACON_MONTHLY_CALL_LIMIT`, `BEACON_DAILY_CALL_LIMIT_BLOCKING`,
-`BEACON_DEBUG`, and `BEACON_DEBUG_DIR`. It can also replace the default HTTP
-2xx counted-status rule with an explicit comma-separated list. The dashboard
-shows whether the daily limit fits the monthly budget and can suggest a daily
-limit without applying it automatically.
-Environment values are the defaults; valid values saved from the dashboard are
-persisted in Beacon's SQLite database and take precedence until cleared. The
-bearer token remains environment-only and is never returned by
-`/dashboard/api/config`.
-
-Only upstream HTTP 2xx responses count toward daily usage by default. An
-explicit status-code list saved in the dashboard replaces that default. Failed
-responses and transport exceptions remain visible in the Calls and Errors views
-for diagnosis but do not consume the daily limit unless explicitly selected.
-The dashboard reports daily-limit validity, monthly-budget consistency, and
-current monthly usage separately. Monthly suggestions use the full monthly
-budget divided by calendar days; saved configuration changes are retained as
-timestamped history so prior limits are not mistaken for current values.
-
-The configuration endpoint accepts the non-secret keys `upstream_url`,
-`read_timeout`, `refresh_interval`, `daily_call_limit`,
-`monthly_call_limit`, `daily_call_limit_blocking`, `debug`, `debug_dir`, and
-`counted_status_codes`. Values are persisted in SQLite and applied to the
-running process without a restart; unknown or malformed updates return HTTP
-400. `counted_status_codes` accepts comma-separated HTTP codes from 100 through
-599. `GET /dashboard/api/config?suggest=true` includes the calculated daily
-suggestion. The endpoint never returns the bearer token.
-
-## Development
-
-Install test dependencies and run the complete suite:
-
-```bash
-.venv/bin/python -m pip install -r requirements/test.txt
-.venv/bin/python -m pytest -v
+```text
+app.py        application composition, lifecycle, security
+settings.py   configuration parsing/validation/precedence
+budget.py     atomic in-process quota reservations/projections
+proxy.py      forwarding, SSE handling, telemetry
+usage.py      provider-neutral token normalization/cost estimates
+dashboard.py  dashboard APIs and data operations
+repository.py SQLite schema, migrations and queries
+events.py     in-process dashboard event bus
+server.py     public facade and CLI
 ```
 
-Build the checked-in Tailwind stylesheet:
+See `docs/ARCHITECTURE.md` for invariants and design decisions.
+
+## Development and verification
+
+Install tests:
+
+```bash
+python -m pip install -r requirements/test.txt
+```
+
+Run all Python tests:
+
+```bash
+python -m pytest -q
+```
+
+The UI has no npm dependencies; Node is used only for deterministic static checks/build copying:
 
 ```bash
 npm ci
 npm run build:css
-```
-
-Run the complete local verification gate, including tests and the stylesheet
-build, with:
-
-```bash
+npm run check:js
 npm run verify
 ```
 
-The CI workflow also compiles Python sources, validates Docker Compose, and builds the container image. See [docs/TESTING.md](docs/TESTING.md) for the test pyramid and validation details.
+Runtime dependency versions used by CI/Docker are pinned in `requirements/runtime.lock.txt`. `pyproject.toml` keeps compatible ranges for normal package installation.
 
-## Data operations
-
-Stop Beacon before copying its SQLite database:
-
-```bash
-./scripts/export-beacon-data.sh beacon-export.db
-./scripts/import-beacon-data.sh beacon-import.db
-```
-
-Exports contain sensitive call metadata and must be handled accordingly.
-
-## Security
-
-Beacon is designed for trusted local use. Do not expose its port without authentication.
-
-The bearer token is forwarded only to `BEACON_UPSTREAM_URL`; it is never written to SQLite, stdout, error messages, or dashboard JSON.
-
-## Contributing
-
-Keep changes focused, add regression coverage, rebuild Tailwind when UI classes change, and run the documented checks. Never commit `.env`, database files, raw debug streams, or exported call data.
+See `docs/TESTING.md` for the full test matrix.
 
 ## License
 
