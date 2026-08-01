@@ -7,7 +7,7 @@ import base64
 import json
 import sqlite3
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -154,9 +154,12 @@ class TestDashboard:
         assert "data-theme-choice" in html
 
     async def test_dashboard_snapshot_contains_health_latency_budgets_and_safe_calls(self, aiohttp_client):
+        started_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         repository.insert_call(
-            f"{_today()}T10:00:00+00:00", "/v1/messages", "visible-model", 10, 5, 100, 200,
-            request_id="visible", finished_at=f"{_today()}T10:00:00.100000+00:00", method="POST",
+            started_at.isoformat(), "/v1/messages", "visible-model", 10, 5, 100, 200,
+            request_id="visible",
+            finished_at=(started_at + timedelta(milliseconds=100)).isoformat(),
+            method="POST",
         )
         app, _ = _app(_settings(no_ui=False, daily_call_limit=10, monthly_call_limit=100))
         client = await aiohttp_client(app)
