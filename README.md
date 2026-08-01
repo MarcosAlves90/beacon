@@ -1,6 +1,6 @@
 # Beacon
 
-Beacon is a local control plane for compatible agentic API traffic. It proxies HTTP/SSE requests to one configured upstream, records safe request metadata in SQLite, enforces optional usage budgets, and exposes a Cupertino-inspired operational dashboard.
+Beacon is a local control panel for compatible agentic API traffic. It proxies HTTP/SSE requests to one configured upstream, records safe request metadata in SQLite, enforces optional usage budgets, and exposes a Cupertino-inspired operational dashboard.
 
 Version: **3.0.0**.
 
