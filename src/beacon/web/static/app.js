@@ -181,6 +181,12 @@ async function openRequest(requestId) {
   $("#copy-request-id").addEventListener("click", async () => { await navigator.clipboard.writeText(call.request_id); $("#copy-request-id").textContent = "Copied"; });
 }
 
+function setSwitch(selector, checked) {
+  const control = $(selector);
+  control.checked = checked;
+  control.setAttribute("aria-checked", String(checked));
+}
+
 function renderConfig(config) {
   state.config = config;
   const settings = config.settings;
@@ -194,8 +200,8 @@ function renderConfig(config) {
   $("#monthly-cost-limit").value = settings.monthly_cost_limit ?? "";
   $("#counted-status-codes").value = settings.counted_status_codes.join(", ");
   $("#status-rule").textContent = settings.counted_status_rule;
-  $("#limit-blocking").checked = settings.daily_call_limit_blocking;
-  $("#debug").checked = settings.debug;
+  setSwitch("#limit-blocking", settings.daily_call_limit_blocking);
+  setSwitch("#debug", settings.debug);
   $("#debug-dir").value = settings.debug_dir;
   $("#reporting-timezone").value = settings.reporting_timezone;
   $("#retention-days").value = settings.retention_days ?? "";
@@ -262,7 +268,6 @@ async function saveSettings(event) {
     if (!confirmed) { $("#debug").checked = false; $("#config-status").textContent = "Debug capture remains off."; return; }
   }
   const payload = {
-    upstream_url: $("#upstream-url").value,
     read_timeout: Number($("#read-timeout").value),
     refresh_interval: Number($("#refresh-interval").value),
     daily_call_limit: optionalNumber("#daily-limit"),
@@ -365,6 +370,7 @@ let searchTimer;
 $("#clear-filters").addEventListener("click", clearFilters);
 $("#load-more").addEventListener("click", () => loadTraffic(true).catch(showError));
 $("#settings-form").addEventListener("submit", saveSettings);
+["#limit-blocking", "#debug"].forEach((selector) => $(selector).addEventListener("change", (event) => event.currentTarget.setAttribute("aria-checked", String(event.currentTarget.checked))));
 $("#suggest-daily-limit").addEventListener("click", () => loadConfig(true).catch((error) => { $("#config-status").textContent = error.message; }));
 $$(`[data-theme-choice]`).forEach((button) => button.addEventListener("click", () => setTheme(button.dataset.themeChoice)));
 $("#config-history").addEventListener("click", async (event) => { const button = event.target.closest("[data-restore-id]"); if (!button) return; if (await confirmAction("Restore this configuration?", "Current non-secret overrides will be replaced by this historical snapshot.", false)) { renderConfig(await api.restoreConfig(button.dataset.restoreId)); await refresh(); } });

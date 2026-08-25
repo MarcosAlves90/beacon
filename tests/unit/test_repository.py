@@ -14,7 +14,9 @@ def tmp_db(tmp_path, monkeypatch):
 
 def _insert(date_str: str, status: int, **kwargs) -> None:
     repository.insert_call(
-        f"{date_str}T10:00:00+00:00", "/v1/messages", "provider-model", 10, 5, 100, status, **kwargs
+        repository.CallRecord(
+            f"{date_str}T10:00:00+00:00", "/v1/messages", "provider-model", 10, 5, 100, status, **kwargs
+        )
     )
 
 
@@ -60,8 +62,10 @@ def test_token_budget_counts_cache_tokens():
 def test_server_side_search_pagination_and_outcome_filters():
     for index in range(4):
         repository.insert_call(
-            f"2026-07-04T10:0{index}:00+00:00", f"/v1/{index}", "target" if index == 2 else "other", 1, 1, 10, 200,
-            request_id=f"r{index}", outcome="completed" if index != 3 else "client_disconnected",
+            repository.CallRecord(
+                f"2026-07-04T10:0{index}:00+00:00", f"/v1/{index}", "target" if index == 2 else "other", 1, 1, 10, 200,
+                request_id=f"r{index}", outcome="completed" if index != 3 else "client_disconnected",
+            )
         )
     searched = repository.query_calls(None, None, q="target")
     assert [row["request_id"] for row in searched] == ["r2"]
@@ -71,17 +75,13 @@ def test_server_side_search_pagination_and_outcome_filters():
     assert repository.query_calls(None, None, outcome="client_disconnected")[0]["request_id"] == "r3"
 
 
-def test_online_backup_round_trip(tmp_path):
+def test_online_backup_round_trip(tmp_path, monkeypatch):
     _insert("2026-07-04", 200, request_id="backup-row")
     destination = tmp_path / "backup.db"
     repository.backup_to(destination)
-    monkeypatch_path = repository.DB_PATH
-    try:
-        repository.DB_PATH = tmp_path / "restored.db"
-        repository.replace_from(destination)
-        assert repository.query_calls_recent(1)[0]["request_id"] == "backup-row"
-    finally:
-        repository.DB_PATH = monkeypatch_path
+    monkeypatch.setattr(repository, "DB_PATH", tmp_path / "restored.db")
+    repository.replace_from(destination)
+    assert repository.query_calls_recent(1)[0]["request_id"] == "backup-row"
 
 
 def test_configuration_history_exposes_diffs_and_restore():

@@ -60,7 +60,7 @@ Appearance defaults to the operating-system preference and supports explicit Sys
 ## API routes
 
 | Method | Path | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `GET` | `/healthz` | Process liveness |
 | `GET` | `/readyz` | SQLite readiness |
 | `GET` | `/`, `/dashboard` | Dashboard shell |
@@ -83,8 +83,8 @@ Appearance defaults to the operating-system preference and supports explicit Sys
 Required locally:
 
 | Variable | Default | Description |
-|---|---:|---|
-| `BEACON_UPSTREAM_URL` | — | HTTP/HTTPS upstream base URL |
+| --- | ---: | --- |
+| `BEACON_UPSTREAM_URL` | — | Authoritative HTTP/HTTPS upstream base URL; recreate the process/container after changing it |
 | `BEACON_BEARER_TOKEN` | — | Upstream bearer token; environment-only |
 | `BEACON_HOST` | `127.0.0.1` | Bind address |
 | `BEACON_PORT` | `9099` | Port |
@@ -93,7 +93,7 @@ Required locally:
 Runtime/usage controls:
 
 | Variable | Default | Description |
-|---|---:|---|
+| --- | ---: | --- |
 | `BEACON_READ_TIMEOUT` | `600` | Upstream read timeout in seconds |
 | `BEACON_UI_REFRESH_INTERVAL` | `1.0` | Snapshot refresh interval/fallback |
 | `BEACON_REPORTING_TIMEZONE` | `UTC` | IANA timezone for daily/monthly reporting |
@@ -109,7 +109,7 @@ Runtime/usage controls:
 Data/diagnostics:
 
 | Variable | Default | Description |
-|---|---:|---|
+| --- | ---: | --- |
 | `BEACON_RETENTION_DAYS` | `90` | Automatic call-metadata retention; blank disables |
 | `BEACON_DEBUG` | `false` | Capture raw streamed upstream bytes locally |
 | `BEACON_DEBUG_DIR` | `beacon-debug` | Debug capture directory |
@@ -153,7 +153,7 @@ Authorization: Bearer <BEACON_ACCESS_TOKEN>
 
 or HTTP Basic authentication with username `beacon` and the access token as password. `/healthz` and `/readyz` remain unauthenticated for runtime health checks.
 
-`BEACON_UPSTREAM_ALLOWLIST` restricts which hosts can be selected at startup or through runtime configuration. When it is blank, Beacon defaults the allowlist to the hostname in `BEACON_UPSTREAM_URL`; changing to another host therefore requires an explicit environment-level allowlist. This reduces the risk of redirecting the environment-only upstream bearer token to an unintended host.
+`BEACON_UPSTREAM_ALLOWLIST` restricts the upstream host accepted from `BEACON_UPSTREAM_URL` at startup. When it is blank, Beacon defaults the allowlist to that URL's hostname. The upstream URL is environment-authoritative and cannot be changed through runtime configuration. This reduces the risk of redirecting the environment-only upstream bearer token to an unintended host.
 
 Debug stream capture is disabled by default and requires explicit confirmation through the dashboard because raw streams may contain prompts, responses, or other sensitive content.
 

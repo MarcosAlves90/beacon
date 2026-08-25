@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import tempfile
 from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientConnectionResetError, web
+from aiohttp import BodyPartReader, ClientConnectionResetError, web
 
 from . import repository
 from .budget import monthly_budget
 from .context import DATA_LOCK_KEY, EVENTS_KEY, SETTINGS_REF_KEY, current_settings
+from .events import EventBus
 from .periods import period_bounds, range_bounds
 from .settings import (
     Settings,
@@ -90,11 +92,12 @@ def _percentile(values: list[int], percentile: float) -> int:
 
 
 
-def _timeline_series(rows: list[Any], range_name: str, timezone_name: str) -> list[dict[str, Any]]:
-    """Build presentation buckets in the configured reporting timezone."""
-    tz = ZoneInfo(timezone_name)
-    now = datetime.now(tz)
-
+def _timeline_bucket_spec(
+    rows: list[sqlite3.Row],
+    range_name: str,
+    now: datetime,
+    tz: ZoneInfo,
+) -> tuple[list[datetime], Callable[[datetime], str], Callable[[datetime], str]]:
     if range_name == "1h":
         step = timedelta(minutes=5)
         anchor = now.replace(second=0, microsecond=0, minute=(now.minute // 5) * 5)
@@ -119,6 +122,13 @@ def _timeline_series(rows: list[Any], range_name: str, timezone_name: str) -> li
         starts = [datetime.strptime(key + "-01", "%Y-%m-%d").replace(tzinfo=tz) for key in month_keys]
         key_for = lambda value: value.strftime("%Y-%m")
         label_for = lambda value: value.strftime("%b %Y")
+    return starts, key_for, label_for
+
+
+def _timeline_series(rows: list[sqlite3.Row], range_name: str, timezone_name: str) -> list[dict[str, Any]]:
+    """Build presentation buckets in the configured reporting timezone."""
+    tz = ZoneInfo(timezone_name)
+    starts, key_for, label_for = _timeline_bucket_spec(rows, range_name, datetime.now(tz), tz)
 
     buckets: dict[str, dict[str, Any]] = {
         key_for(start): {"label": label_for(start), "calls": 0, "tokens": 0, "errors": 0, "cost": 0.0, "latency_total": 0, "latency_count": 0}
@@ -129,18 +139,24 @@ def _timeline_series(rows: list[Any], range_name: str, timezone_name: str) -> li
         key = key_for(local)
         if key not in buckets:
             continue
-        bucket = buckets[key]
-        bucket["calls"] += 1
-        bucket["tokens"] += int(row["input_tok"] or 0) + int(row["cache_read_tok"] or 0) + int(row["cache_write_tok"] or 0) + int(row["output_tok"] or 0)
-        bucket["errors"] += 1 if int(row["status"] or 0) >= 400 or row["outcome"] != "completed" else 0
-        bucket["cost"] += float(row["estimated_cost"] or 0)
-        bucket["latency_total"] += int(row["duration_ms"] or 0)
-        bucket["latency_count"] += 1
-    result = []
-    for bucket in buckets.values():
-        latency = round(bucket.pop("latency_total") / max(bucket.pop("latency_count"), 1)) if bucket["calls"] else 0
-        result.append({**bucket, "latency": latency})
-    return result
+        _update_timeline_bucket(buckets[key], row)
+    return [_finalize_timeline_bucket(bucket) for bucket in buckets.values()]
+
+
+def _update_timeline_bucket(bucket: dict[str, Any], row: sqlite3.Row) -> None:
+    bucket["calls"] += 1
+    bucket["tokens"] += int(row["input_tok"] or 0) + int(row["cache_read_tok"] or 0) + int(row["cache_write_tok"] or 0) + int(row["output_tok"] or 0)
+    bucket["errors"] += 1 if int(row["status"] or 0) >= 400 or row["outcome"] != "completed" else 0
+    bucket["cost"] += float(row["estimated_cost"] or 0)
+    bucket["latency_total"] += int(row["duration_ms"] or 0)
+    bucket["latency_count"] += 1
+
+
+def _finalize_timeline_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    latency_total = bucket.pop("latency_total")
+    latency_count = bucket.pop("latency_count")
+    latency = round(latency_total / max(latency_count, 1)) if bucket["calls"] else 0
+    return {**bucket, "latency": latency}
 
 
 def _health_json(row: Any | None) -> dict[str, Any]:
@@ -176,7 +192,7 @@ def _budget_projection(used: int, today: date, limit: int | None) -> dict[str, A
     return {"projected": projected, "percentage": percentage, "exhaustion_day": exhaustion_day}
 
 
-def _alerts(stats: dict[str, Any], monthly_budget: dict[str, Any], latency: dict[str, int], settings: Settings) -> list[dict[str, str]]:
+def _alerts(stats: dict[str, Any], monthly_budget: Mapping[str, Any], latency: dict[str, int], settings: Settings) -> list[dict[str, str]]:
     alerts: list[dict[str, str]] = []
     percentage = _budget_projection(monthly_budget["used"], datetime.now(ZoneInfo(settings.reporting_timezone)).date(), monthly_budget["limit"])["percentage"]
     if percentage is not None and percentage >= settings.alert_budget_threshold:
@@ -190,7 +206,7 @@ def _alerts(stats: dict[str, Any], monthly_budget: dict[str, Any], latency: dict
     return alerts
 
 
-async def _dashboard_page(_request: web.Request) -> web.StreamResponse:
+async def _dashboard_page(_request: web.Request) -> web.StreamResponse:  # NOSONAR - aiohttp handlers must be async
     return web.FileResponse(_WEB_DIR / "index.html")
 
 
@@ -206,16 +222,19 @@ async def _dashboard_data(request: web.Request) -> web.Response:
     stream_value = request.query.get("stream")
     stream = None if stream_value not in {"true", "false"} else stream_value == "true"
 
-    all_stats, today_stats, month_stats, calls, breakdowns, latencies, recent_health, usage_rows = await asyncio.gather(
-        asyncio.to_thread(repository.query_stats_alltime, settings.counted_status_codes),
-        asyncio.to_thread(repository.query_stats_range, day_start, day_end, settings.counted_status_codes),
-        asyncio.to_thread(repository.query_stats_range, month_start, month_end, settings.counted_status_codes),
-        asyncio.to_thread(repository.query_calls, date_from, date_to, None, None, status, q=q, outcome=outcome, method=method, stream=stream, limit=50),
-        asyncio.to_thread(repository.query_breakdowns, date_from, date_to),
-        asyncio.to_thread(repository.query_latency_values, date_from, date_to),
-        asyncio.to_thread(repository.query_recent_health),
-        asyncio.to_thread(repository.query_usage_rows, date_from or "0001-01-01T00:00:00+00:00", date_to),
-    )
+    all_stats_task = asyncio.create_task(asyncio.to_thread(repository.query_stats_alltime, settings.counted_status_codes))
+    today_stats_task = asyncio.create_task(asyncio.to_thread(repository.query_stats_range, day_start, day_end, settings.counted_status_codes))
+    month_stats_task = asyncio.create_task(asyncio.to_thread(repository.query_stats_range, month_start, month_end, settings.counted_status_codes))
+    calls_task = asyncio.create_task(asyncio.to_thread(repository.query_calls, date_from, date_to, None, None, status, q=q, outcome=outcome, method=method, stream=stream, limit=50))
+    breakdowns_task = asyncio.create_task(asyncio.to_thread(repository.query_breakdowns, date_from, date_to))
+    latencies_task = asyncio.create_task(asyncio.to_thread(repository.query_latency_values, date_from, date_to))
+    recent_health_task = asyncio.create_task(asyncio.to_thread(repository.query_recent_health))
+    usage_rows_task = asyncio.create_task(asyncio.to_thread(repository.query_usage_rows, date_from or "0001-01-01T00:00:00+00:00", date_to))
+    await asyncio.gather(all_stats_task, today_stats_task, month_stats_task, calls_task)
+    await asyncio.gather(breakdowns_task, latencies_task, recent_health_task, usage_rows_task)
+    all_stats, today_stats, month_stats, calls = all_stats_task.result(), today_stats_task.result(), month_stats_task.result(), calls_task.result()
+    breakdowns, latencies = breakdowns_task.result(), latencies_task.result()
+    recent_health, usage_rows = recent_health_task.result(), usage_rows_task.result()
     daily_used = await asyncio.to_thread(repository.query_billable_count_between, day_start, day_end, settings.counted_status_codes)
     monthly_used = await asyncio.to_thread(repository.query_billable_count_between, month_start, month_end, settings.counted_status_codes)
     daily_tokens = await asyncio.to_thread(repository.query_token_count_between, day_start, day_end)
@@ -246,7 +265,6 @@ async def _dashboard_data(request: web.Request) -> web.Response:
 
 
 async def _dashboard_calls(request: web.Request) -> web.Response:
-    settings = current_settings(request)
     date_from, date_to = range_bounds(request.query.get("range", "7d"))
     cursor = int(request.query["cursor"]) if request.query.get("cursor", "").isdigit() else None
     status = int(request.query["status"]) if request.query.get("status", "").isdigit() else None
@@ -328,12 +346,12 @@ async def _dashboard_config_update(request: web.Request) -> web.Response:
         return web.json_response({"error": "Configuration body must be an object"}, status=400)
     unknown = set(body) - _RUNTIME_CONFIG_KEYS - {"confirm_debug_capture"}
     if unknown:
-        return web.json_response({"error": f"Unsupported configuration key: {sorted(unknown)[0]}"}, status=400)
+        return web.json_response({"error": f"Unsupported configuration key: {min(unknown)}"}, status=400)
     if body.get("debug") is True and not current.debug and body.get("confirm_debug_capture") is not True:
         return web.json_response({"error": "Enabling debug capture requires explicit confirmation"}, status=409)
     try:
-        serialized = {key: _serialize_runtime_override(key, value, current) for key, value in body.items() if key in _RUNTIME_CONFIG_KEYS}
-    except (ValueError, json.JSONDecodeError) as exc:
+        serialized = {key: _serialize_runtime_override(key, value) for key, value in body.items() if key in _RUNTIME_CONFIG_KEYS}
+    except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
     async with request.app[DATA_LOCK_KEY]:
         await asyncio.to_thread(repository.update_config_overrides, serialized)
@@ -377,7 +395,7 @@ async def _dashboard_events(request: web.Request) -> web.StreamResponse:
     return response
 
 
-async def _healthz(_request: web.Request) -> web.Response:
+async def _healthz(_request: web.Request) -> web.Response:  # NOSONAR - aiohttp handlers must be async
     return web.json_response({"status": "ok"})
 
 
@@ -415,9 +433,13 @@ async def _data_delete_all(request: web.Request) -> web.Response:
     return web.json_response({"deleted": deleted})
 
 
+def _temporary_database_path(prefix: str) -> Path:
+    with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".db", delete=False) as handle:
+        return Path(handle.name)
+
+
 async def _data_export(_request: web.Request) -> web.Response:
-    with tempfile.NamedTemporaryFile(prefix="beacon-export-", suffix=".db", delete=False) as handle:
-        path = Path(handle.name)
+    path = await asyncio.to_thread(_temporary_database_path, "beacon-export-")
     try:
         await asyncio.to_thread(repository.backup_to, path)
         data = await asyncio.to_thread(path.read_bytes)
@@ -429,10 +451,10 @@ async def _data_export(_request: web.Request) -> web.Response:
 async def _data_import(request: web.Request) -> web.Response:
     reader = await request.multipart()
     part = await reader.next()
-    if part is None or part.name != "database":
+    if not isinstance(part, BodyPartReader) or part.name != "database":
         return web.json_response({"error": "database file is required"}, status=400)
-    with tempfile.NamedTemporaryFile(prefix="beacon-import-", suffix=".db", delete=False) as handle:
-        path = Path(handle.name)
+    path = await asyncio.to_thread(_temporary_database_path, "beacon-import-")
+    with path.open("wb") as handle:
         while chunk := await part.read_chunk():
             handle.write(chunk)
     try:
@@ -446,5 +468,3 @@ async def _data_import(request: web.Request) -> web.Response:
     request.app[SETTINGS_REF_KEY]["value"] = _apply_runtime_overrides(_environment_runtime_settings(current), await asyncio.to_thread(repository.get_config_overrides))
     request.app[EVENTS_KEY].publish({"type": "data.imported"})
     return web.json_response({"status": "imported"})
-
-

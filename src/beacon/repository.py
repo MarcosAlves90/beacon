@@ -13,11 +13,50 @@ import os
 import shutil
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, TypedDict
 
 DB_PATH = Path.cwd() / "beacon.db"
+_INTEGER_NOT_NULL_DEFAULT_ZERO = "INTEGER NOT NULL DEFAULT 0"
+_MIDNIGHT_SUFFIX = "T00:00:00"
+
+
+class ConfigChange(TypedDict):
+    key: str
+    before: str | None
+    after: str | None
+
+
+class ConfigSnapshot(TypedDict):
+    id: int
+    changed_at: str
+    overrides: dict[str, str]
+    changes: list[ConfigChange]
+
+
+@dataclass(frozen=True, slots=True)
+class CallRecord:
+    ts: str
+    endpoint: str
+    model: str | None
+    input_tok: int
+    output_tok: int
+    duration_ms: int
+    status: int
+    request_id: str | None = None
+    finished_at: str | None = None
+    method: str = "POST"
+    provider: str | None = None
+    cache_read_tok: int = 0
+    cache_write_tok: int = 0
+    outcome: str = "completed"
+    error_type: str | None = None
+    stream: bool = False
+    request_bytes: int = 0
+    response_bytes: int = 0
+    estimated_cost: float = 0.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -64,13 +103,13 @@ _CALL_MIGRATIONS: dict[str, str] = {
     "finished_at": "TEXT",
     "method": "TEXT NOT NULL DEFAULT 'POST'",
     "provider": "TEXT",
-    "cache_read_tok": "INTEGER NOT NULL DEFAULT 0",
-    "cache_write_tok": "INTEGER NOT NULL DEFAULT 0",
+    "cache_read_tok": _INTEGER_NOT_NULL_DEFAULT_ZERO,
+    "cache_write_tok": _INTEGER_NOT_NULL_DEFAULT_ZERO,
     "outcome": "TEXT NOT NULL DEFAULT 'completed'",
     "error_type": "TEXT",
-    "stream": "INTEGER NOT NULL DEFAULT 0",
-    "request_bytes": "INTEGER NOT NULL DEFAULT 0",
-    "response_bytes": "INTEGER NOT NULL DEFAULT 0",
+    "stream": _INTEGER_NOT_NULL_DEFAULT_ZERO,
+    "request_bytes": _INTEGER_NOT_NULL_DEFAULT_ZERO,
+    "response_bytes": _INTEGER_NOT_NULL_DEFAULT_ZERO,
     "estimated_cost": "REAL NOT NULL DEFAULT 0",
 }
 
@@ -133,28 +172,7 @@ def database_size() -> int:
     return path.stat().st_size if path.exists() else 0
 
 
-def insert_call(
-    ts: str,
-    endpoint: str,
-    model: str | None,
-    input_tok: int,
-    output_tok: int,
-    duration_ms: int,
-    status: int,
-    *,
-    request_id: str | None = None,
-    finished_at: str | None = None,
-    method: str = "POST",
-    provider: str | None = None,
-    cache_read_tok: int = 0,
-    cache_write_tok: int = 0,
-    outcome: str = "completed",
-    error_type: str | None = None,
-    stream: bool = False,
-    request_bytes: int = 0,
-    response_bytes: int = 0,
-    estimated_cost: float = 0.0,
-) -> None:
+def insert_call(call: CallRecord) -> None:
     with _conn() as conn:
         conn.execute(
             """INSERT INTO calls (
@@ -164,25 +182,25 @@ def insert_call(
                    response_bytes, estimated_cost
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                ts,
-                endpoint,
-                model,
-                max(int(input_tok or 0), 0),
-                max(int(output_tok or 0), 0),
-                max(int(duration_ms or 0), 0),
-                int(status or 0),
-                request_id,
-                finished_at,
-                method.upper(),
-                provider,
-                max(int(cache_read_tok or 0), 0),
-                max(int(cache_write_tok or 0), 0),
-                outcome,
-                error_type,
-                1 if stream else 0,
-                max(int(request_bytes or 0), 0),
-                max(int(response_bytes or 0), 0),
-                max(float(estimated_cost or 0), 0.0),
+                call.ts,
+                call.endpoint,
+                call.model,
+                max(int(call.input_tok or 0), 0),
+                max(int(call.output_tok or 0), 0),
+                max(int(call.duration_ms or 0), 0),
+                int(call.status or 0),
+                call.request_id,
+                call.finished_at,
+                call.method.upper(),
+                call.provider,
+                max(int(call.cache_read_tok or 0), 0),
+                max(int(call.cache_write_tok or 0), 0),
+                call.outcome,
+                call.error_type,
+                1 if call.stream else 0,
+                max(int(call.request_bytes or 0), 0),
+                max(int(call.response_bytes or 0), 0),
+                max(float(call.estimated_cost or 0), 0.0),
             ),
         )
 
@@ -214,17 +232,17 @@ def update_config_overrides(values: dict[str, str | None]) -> None:
         )
 
 
-def get_config_history(limit: int = 25) -> list[dict[str, object]]:
+def get_config_history(limit: int = 25) -> list[ConfigSnapshot]:
     with _conn(readonly=True) as conn:
         rows = conn.execute(
             """SELECT id, changed_at, overrides FROM app_config_history
                ORDER BY id DESC LIMIT ?""",
             (max(1, min(limit, 100)),),
         ).fetchall()
-    snapshots = [
-        {"id": row["id"], "changed_at": row["changed_at"], "overrides": json.loads(row["overrides"])}
-        for row in rows
-    ]
+    snapshots: list[ConfigSnapshot] = []
+    for row in rows:
+        overrides: dict[str, str] = json.loads(row["overrides"])
+        snapshots.append({"id": row["id"], "changed_at": row["changed_at"], "overrides": overrides, "changes": []})
     for index, item in enumerate(snapshots):
         older = snapshots[index + 1]["overrides"] if index + 1 < len(snapshots) else {}
         current = item["overrides"]
@@ -311,11 +329,11 @@ def query_stats_range(
 
 
 def query_stats_today(today_prefix: str, counted_status_codes: tuple[int, ...] | None = None) -> sqlite3.Row:
-    return query_stats_range(today_prefix + "T00:00:00", None, counted_status_codes)
+    return query_stats_range(today_prefix + _MIDNIGHT_SUFFIX, None, counted_status_codes)
 
 
 def query_stats_month(month_prefix: str, counted_status_codes: tuple[int, ...] | None = None) -> sqlite3.Row:
-    return query_stats_range(month_prefix + "-01T00:00:00", None, counted_status_codes)
+    return query_stats_range(month_prefix + "-01" + _MIDNIGHT_SUFFIX, None, counted_status_codes)
 
 
 def query_billable_count_between(
@@ -334,7 +352,7 @@ def query_billable_count_between(
 
 
 def query_billable_count_today(today_prefix: str, counted_status_codes: tuple[int, ...] | None = None) -> int:
-    return query_billable_count_between(today_prefix + "T00:00:00", None, counted_status_codes)
+    return query_billable_count_between(today_prefix + _MIDNIGHT_SUFFIX, None, counted_status_codes)
 
 
 def query_token_count_between(date_from: str, date_to: str | None) -> int:
@@ -376,7 +394,7 @@ def query_usage_by_day(
                WHERE ts >= ? AND {status_clause}
                GROUP BY substr(ts, 1, 10)
                ORDER BY day""",
-            [date_from + "T00:00:00"] + status_params,
+            [date_from + _MIDNIGHT_SUFFIX] + status_params,
         ).fetchall()
 
 
@@ -562,6 +580,18 @@ def replace_from(source: Path) -> None:
     init()
 
 
+def _append_filter(
+    clauses: list[str],
+    params: list[Any],
+    clause: str,
+    *values: Any,
+    enabled: bool,
+) -> None:
+    if enabled:
+        clauses.append(clause)
+        params.extend(values)
+
+
 def _build_where(
     *,
     date_from: str | None = None,
@@ -578,36 +608,26 @@ def _build_where(
 ) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
-    if date_from:
-        clauses.append("ts >= ?")
-        params.append(date_from)
-    if date_to:
-        clauses.append("ts <= ?" if inclusive_date_to else "ts < ?")
-        params.append(date_to + "T23:59:59" if inclusive_date_to and "T" not in date_to else date_to)
-    if endpoint:
-        clauses.append("endpoint = ?")
-        params.append(endpoint)
-    if model:
-        clauses.append("model = ?")
-        params.append(model)
-    if status is not None:
-        clauses.append("status = ?")
-        params.append(status)
-    if q:
-        clauses.append("(endpoint LIKE ? OR model LIKE ? OR request_id LIKE ? OR error_type LIKE ?)")
-        needle = f"%{q}%"
-        params.extend([needle, needle, needle, needle])
-    if outcome:
-        clauses.append("outcome = ?")
-        params.append(outcome)
-    if method:
-        clauses.append("method = ?")
-        params.append(method.upper())
-    if stream is not None:
-        clauses.append("stream = ?")
-        params.append(1 if stream else 0)
-    if cursor is not None:
-        clauses.append("id < ?")
-        params.append(cursor)
+    date_to_value = date_to + "T23:59:59" if date_to and inclusive_date_to and "T" not in date_to else date_to
+    needle = f"%{q}%"
+    _append_filter(clauses, params, "ts >= ?", date_from, enabled=bool(date_from))
+    _append_filter(clauses, params, "ts <= ?" if inclusive_date_to else "ts < ?", date_to_value, enabled=bool(date_to))
+    _append_filter(clauses, params, "endpoint = ?", endpoint, enabled=bool(endpoint))
+    _append_filter(clauses, params, "model = ?", model, enabled=bool(model))
+    _append_filter(clauses, params, "status = ?", status, enabled=status is not None)
+    _append_filter(
+        clauses,
+        params,
+        "(endpoint LIKE ? OR model LIKE ? OR request_id LIKE ? OR error_type LIKE ?)",
+        needle,
+        needle,
+        needle,
+        needle,
+        enabled=bool(q),
+    )
+    _append_filter(clauses, params, "outcome = ?", outcome, enabled=bool(outcome))
+    _append_filter(clauses, params, "method = ?", method.upper() if method else method, enabled=bool(method))
+    _append_filter(clauses, params, "stream = ?", 1 if stream else 0, enabled=stream is not None)
+    _append_filter(clauses, params, "id < ?", cursor, enabled=cursor is not None)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     return where, params

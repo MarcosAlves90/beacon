@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -46,7 +46,6 @@ class Settings:
 
 _RUNTIME_CONFIG_KEYS = frozenset(
     {
-        "upstream_url",
         "counted_status_codes",
         "monthly_call_limit",
         "read_timeout",
@@ -66,6 +65,20 @@ _RUNTIME_CONFIG_KEYS = frozenset(
         "alert_p95_ms",
     }
 )
+
+_LIMIT_OVERRIDE_KEYS = frozenset(
+    {
+        "daily_call_limit",
+        "monthly_call_limit",
+        "daily_token_limit",
+        "monthly_token_limit",
+        "retention_days",
+        "alert_budget_threshold",
+        "alert_error_rate_threshold",
+        "alert_p95_ms",
+    }
+)
+_PERCENTAGE_OVERRIDE_KEYS = frozenset({"alert_budget_threshold", "alert_error_rate_threshold"})
 
 
 def _bool_env(name: str) -> bool:
@@ -162,8 +175,26 @@ def _parse_pricing(raw: str | None, fallback: dict[str, dict[str, float]]) -> di
     try:
         value = json.loads(raw)
         return _validate_pricing(value)
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError):
         return fallback
+
+
+def _validate_model_prices(model: Any, prices: Any) -> tuple[str, dict[str, float]]:
+    if not isinstance(model, str) or not model.strip() or not isinstance(prices, dict):
+        raise ValueError("model_pricing entries must map model names to price objects")
+    allowed = {"input_per_million", "output_per_million", "cache_read_per_million", "cache_write_per_million"}
+    entry: dict[str, float] = {}
+    for key, raw in prices.items():
+        if key not in allowed:
+            raise ValueError(f"unsupported pricing field: {key}")
+        try:
+            number = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be numeric") from exc
+        if number < 0:
+            raise ValueError(f"{key} must be non-negative")
+        entry[key] = number
+    return model.strip(), entry
 
 
 def _validate_pricing(value: Any) -> dict[str, dict[str, float]]:
@@ -171,23 +202,10 @@ def _validate_pricing(value: Any) -> dict[str, dict[str, float]]:
         return {}
     if not isinstance(value, dict):
         raise ValueError("model_pricing must be a JSON object")
-    allowed = {"input_per_million", "output_per_million", "cache_read_per_million", "cache_write_per_million"}
     normalized: dict[str, dict[str, float]] = {}
     for model, prices in value.items():
-        if not isinstance(model, str) or not model.strip() or not isinstance(prices, dict):
-            raise ValueError("model_pricing entries must map model names to price objects")
-        entry: dict[str, float] = {}
-        for key, raw in prices.items():
-            if key not in allowed:
-                raise ValueError(f"unsupported pricing field: {key}")
-            try:
-                number = float(raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{key} must be numeric") from exc
-            if number < 0:
-                raise ValueError(f"{key} must be non-negative")
-            entry[key] = number
-        normalized[model.strip()] = entry
+        name, entry = _validate_model_prices(model, prices)
+        normalized[name] = entry
     return normalized
 
 
@@ -221,17 +239,13 @@ def _upstream_allowed(value: str, allowlist: tuple[str, ...]) -> bool:
 
 
 def _apply_runtime_overrides(settings: Settings, overrides: dict[str, str]) -> Settings:
-    upstream = overrides.get("upstream_url", settings.upstream_url)
-    if not _upstream_allowed(upstream or "", settings.upstream_allowlist):
-        upstream = settings.upstream_url
     timezone_name = overrides.get("reporting_timezone", settings.reporting_timezone)
     try:
         timezone_name = _validate_timezone(timezone_name)
     except ValueError:
         timezone_name = settings.reporting_timezone
-    return replace(
+    return cast(Settings, replace(
         settings,
-        upstream_url=upstream,
         read_timeout=_parse_positive_float(overrides.get("read_timeout"), "read_timeout", settings.read_timeout),
         refresh_interval=_parse_positive_float(overrides.get("refresh_interval"), "refresh_interval", settings.refresh_interval),
         daily_call_limit=_parse_limit(overrides.get("daily_call_limit"), settings.daily_call_limit),
@@ -249,7 +263,7 @@ def _apply_runtime_overrides(settings: Settings, overrides: dict[str, str]) -> S
         alert_budget_threshold=_parse_limit(overrides.get("alert_budget_threshold"), settings.alert_budget_threshold) or 0,
         alert_error_rate_threshold=_parse_limit(overrides.get("alert_error_rate_threshold"), settings.alert_error_rate_threshold) or 0,
         alert_p95_ms=_parse_limit(overrides.get("alert_p95_ms"), settings.alert_p95_ms) or 0,
-    )
+    ))
 
 
 def _environment_runtime_settings(settings: Settings) -> Settings:
@@ -258,9 +272,10 @@ def _environment_runtime_settings(settings: Settings) -> Settings:
         timezone_name = _validate_timezone(timezone_name)
     except ValueError:
         timezone_name = "UTC"
-    return replace(
+    upstream = os.getenv("BEACON_UPSTREAM_URL", settings.upstream_url or "").strip().rstrip("/")
+    return cast(Settings, replace(
         settings,
-        upstream_url=os.getenv("BEACON_UPSTREAM_URL", settings.upstream_url).strip().rstrip("/"),
+        upstream_url=upstream,
         read_timeout=_parse_positive_float(os.getenv("BEACON_READ_TIMEOUT"), "read_timeout", 600),
         refresh_interval=_parse_positive_float(os.getenv("BEACON_UI_REFRESH_INTERVAL"), "refresh_interval", 1.0),
         daily_call_limit=_parse_limit(os.getenv("BEACON_DAILY_CALL_LIMIT"), None),
@@ -278,41 +293,51 @@ def _environment_runtime_settings(settings: Settings) -> Settings:
         alert_budget_threshold=_parse_limit(os.getenv("BEACON_ALERT_BUDGET_THRESHOLD"), 80) or 0,
         alert_error_rate_threshold=_parse_limit(os.getenv("BEACON_ALERT_ERROR_RATE_THRESHOLD"), 20) or 0,
         alert_p95_ms=_parse_limit(os.getenv("BEACON_ALERT_P95_MS"), 10_000) or 0,
-    )
+    ))
 
 
-def _serialize_runtime_override(key: str, value: Any, settings: Settings | None = None) -> str | None:
+def _serialize_limit_override(key: str, value: Any) -> str:
+    parsed = _parse_limit(str(value), None)
+    if parsed is None:
+        raise ValueError(f"{key} must be a non-negative integer")
+    if key in _PERCENTAGE_OVERRIDE_KEYS and parsed > 100:
+        raise ValueError(f"{key} must be between 0 and 100")
+    return str(parsed)
+
+
+def _serialize_cost_override(value: Any) -> str:
+    parsed = _parse_optional_float(str(value), None)
+    if parsed is None:
+        raise ValueError("monthly_cost_limit must be a non-negative number")
+    return str(parsed)
+
+
+def _serialize_positive_float_override(key: str, value: Any) -> str:
+    parsed = _parse_positive_float(str(value), key, 0)
+    if parsed <= 0:
+        raise ValueError(f"{key} must be greater than zero")
+    return str(int(parsed)) if parsed.is_integer() else str(parsed)
+
+
+def _serialize_bool_override(key: str, value: Any) -> str:
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be boolean")
+    return "true" if value else "false"
+
+
+def _serialize_runtime_override(key: str, value: Any) -> str | None:
     if value is None:
         return None
-    if key == "upstream_url":
-        upstream = str(value).strip().rstrip("/")
-        allowlist = settings.upstream_allowlist if settings else ()
-        if not _upstream_allowed(upstream, allowlist):
-            raise ValueError("upstream_url must be an allowed HTTP or HTTPS URL")
-        return upstream
     if key == "counted_status_codes":
         return json.dumps(list(_parse_status_codes_input(value)))
-    if key in {"daily_call_limit", "monthly_call_limit", "daily_token_limit", "monthly_token_limit", "retention_days", "alert_budget_threshold", "alert_error_rate_threshold", "alert_p95_ms"}:
-        parsed = _parse_limit(str(value), None)
-        if parsed is None:
-            raise ValueError(f"{key} must be a non-negative integer")
-        if key in {"alert_budget_threshold", "alert_error_rate_threshold"} and parsed > 100:
-            raise ValueError(f"{key} must be between 0 and 100")
-        return str(parsed)
+    if key in _LIMIT_OVERRIDE_KEYS:
+        return _serialize_limit_override(key, value)
     if key == "monthly_cost_limit":
-        parsed = _parse_optional_float(str(value), None)
-        if parsed is None:
-            raise ValueError("monthly_cost_limit must be a non-negative number")
-        return str(parsed)
+        return _serialize_cost_override(value)
     if key in {"read_timeout", "refresh_interval"}:
-        parsed = _parse_positive_float(str(value), key, 0)
-        if parsed <= 0:
-            raise ValueError(f"{key} must be greater than zero")
-        return str(int(parsed)) if parsed.is_integer() else str(parsed)
+        return _serialize_positive_float_override(key, value)
     if key in {"daily_call_limit_blocking", "debug"}:
-        if not isinstance(value, bool):
-            raise ValueError(f"{key} must be boolean")
-        return "true" if value else "false"
+        return _serialize_bool_override(key, value)
     if key == "debug_dir":
         path = str(value).strip()
         if not path:
@@ -337,36 +362,46 @@ def _read_port() -> int:
     return port
 
 
-def _load_settings(no_ui: bool = False) -> Settings:
-    repository.init()
-    overrides = repository.get_config_overrides()
-    env_upstream = os.getenv("BEACON_UPSTREAM_URL", "").strip().rstrip("/")
+def _read_upstream_environment() -> tuple[str, str, tuple[str, ...]]:
+    upstream = os.getenv("BEACON_UPSTREAM_URL", "").strip().rstrip("/")
     token = os.getenv("BEACON_BEARER_TOKEN", "").strip()
     configured_allowlist = tuple(filter(None, (part.strip() for part in os.getenv("BEACON_UPSTREAM_ALLOWLIST", "").split(","))))
-    default_host = (urlsplit(env_upstream).hostname or "").lower() if env_upstream else ""
+    default_host = (urlsplit(upstream).hostname or "").lower() if upstream else ""
     allowlist = configured_allowlist or ((default_host,) if default_host else ())
-    upstream = overrides.get("upstream_url", env_upstream).strip().rstrip("/")
-    if not _upstream_allowed(upstream, allowlist):
-        upstream = env_upstream
     if not upstream:
         raise SystemExit("Error: BEACON_UPSTREAM_URL is missing. Copy .env.example and fill it in.")
     if not _upstream_allowed(upstream, allowlist):
         raise SystemExit(f"Error: BEACON_UPSTREAM_URL is invalid or not allowlisted: {upstream!r}")
     if not token:
         raise SystemExit("Error: BEACON_BEARER_TOKEN is missing. Copy .env.example and fill it in.")
+    return upstream, token, allowlist
+
+
+def _read_bind_environment() -> tuple[str, bool, str | None]:
     host = os.getenv("BEACON_HOST", "127.0.0.1").strip() or "127.0.0.1"
     allow_remote = _bool_env("BEACON_ALLOW_REMOTE")
     access_token = os.getenv("BEACON_ACCESS_TOKEN", "").strip() or None
-    if host not in _LOOPBACK_HOSTS:
-        if not allow_remote:
-            raise SystemExit("Error: non-loopback BEACON_HOST requires BEACON_ALLOW_REMOTE=true")
-        if not access_token:
-            raise SystemExit("Error: remote bind requires BEACON_ACCESS_TOKEN for inbound authentication")
+    if host not in _LOOPBACK_HOSTS and not allow_remote:
+        raise SystemExit("Error: non-loopback BEACON_HOST requires BEACON_ALLOW_REMOTE=true")
+    if host not in _LOOPBACK_HOSTS and not access_token:
+        raise SystemExit("Error: remote bind requires BEACON_ACCESS_TOKEN for inbound authentication")
+    return host, allow_remote, access_token
+
+
+def _read_reporting_timezone() -> str:
     timezone_name = os.getenv("BEACON_REPORTING_TIMEZONE", "UTC").strip() or "UTC"
     try:
-        _validate_timezone(timezone_name)
+        return _validate_timezone(timezone_name)
     except ValueError as exc:
         raise SystemExit(f"Error: {exc}") from exc
+
+
+def _load_settings(no_ui: bool = False) -> Settings:
+    repository.init()
+    overrides = repository.get_config_overrides()
+    upstream, token, allowlist = _read_upstream_environment()
+    host, allow_remote, access_token = _read_bind_environment()
+    timezone_name = _read_reporting_timezone()
     settings = Settings(
         upstream_url=upstream,
         bearer_token=token,
@@ -395,4 +430,3 @@ def _load_settings(no_ui: bool = False) -> Settings:
         upstream_allowlist=allowlist,
     )
     return _apply_runtime_overrides(settings, overrides)
-

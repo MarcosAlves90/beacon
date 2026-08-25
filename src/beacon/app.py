@@ -22,6 +22,7 @@ from .context import (
     HTTP_CLIENT_KEY,
     RETENTION_TASK_KEY,
     SETTINGS_REF_KEY,
+    SettingsRef,
     current_settings,
 )
 from .dashboard import (
@@ -48,7 +49,7 @@ from .settings import Settings, _LOOPBACK_HOSTS
 _WEB_DIR = Path(__file__).with_name("web")
 
 
-async def _security_headers(request: web.Request, response: web.StreamResponse) -> None:
+async def _security_headers(request: web.Request, response: web.StreamResponse) -> None:  # NOSONAR - aiohttp signal receivers must be async
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -98,7 +99,7 @@ async def _security_middleware(request: web.Request, handler):
 
 
 async def _startup(app: web.Application) -> None:
-    repository.init()
+    await asyncio.to_thread(repository.init)
     factory = app.get(HTTP_CLIENT_FACTORY_KEY, httpx.AsyncClient)
     app[HTTP_CLIENT_KEY] = factory(follow_redirects=False)
     app[RETENTION_TASK_KEY] = asyncio.create_task(_retention_loop(app))
@@ -108,10 +109,7 @@ async def _cleanup(app: web.Application) -> None:
     task = app.get(RETENTION_TASK_KEY)
     if task:
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        await asyncio.gather(task, return_exceptions=True)
     client = app.get(HTTP_CLIENT_KEY)
     if client:
         await client.aclose()
@@ -131,7 +129,7 @@ async def _retention_loop(app: web.Application) -> None:
 
 def create_app(settings: Settings, *, http_client_factory=None) -> web.Application:
     app = web.Application(middlewares=[_security_middleware])
-    app[SETTINGS_REF_KEY] = {"value": settings}
+    app[SETTINGS_REF_KEY] = SettingsRef(value=settings)
     app[BUDGET_GUARD_KEY] = BudgetGuard()
     app[EVENTS_KEY] = EventBus()
     app[DATA_LOCK_KEY] = asyncio.Lock()

@@ -5,11 +5,29 @@ from __future__ import annotations
 import asyncio
 from calendar import monthrange
 from datetime import date
-from typing import Any
+from typing import NotRequired, TypedDict
 
 from . import repository
 from .periods import period_bounds
 from .settings import Settings
+
+
+class MonthlyBudget(TypedDict):
+    limit: int | None
+    used: int
+    remaining: int | None
+    days_in_month: int
+    days_elapsed: int
+    days_remaining: int
+    daily_limit: int | None
+    daily_limit_valid: bool
+    daily_limit_validation: str
+    monthly_budget_consistency: str
+    monthly_usage_status: str
+    daily_limit_status: str
+    warning: NotRequired[str]
+    suggested_daily_limit: NotRequired[int]
+    suggestion_explanation: NotRequired[str]
 
 
 class BudgetGuard:
@@ -68,7 +86,7 @@ def monthly_budget(
     daily_limit: int | None,
     monthly_limit: int | None,
     include_suggestion: bool = False,
-) -> dict[str, int | str | None]:
+) -> MonthlyBudget:
     days_in_month = monthrange(today.year, today.month)[1]
     days_remaining = max(days_in_month - today.day, 0)
     remaining = max(monthly_limit - used, 0) if monthly_limit is not None else None
@@ -87,7 +105,7 @@ def monthly_budget(
         usage_status = "at_limit"
     else:
         usage_status = "within_budget"
-    result: dict[str, int | str | None] = {
+    result: MonthlyBudget = {
         "limit": monthly_limit,
         "used": used,
         "remaining": remaining,

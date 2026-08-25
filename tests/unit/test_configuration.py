@@ -43,14 +43,18 @@ def test_invalid_persisted_override_falls_back_to_environment(monkeypatch):
     assert settings.read_timeout == 600
 
 
-def test_invalid_persisted_upstream_falls_back_to_environment(monkeypatch):
-    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test")
+def test_persisted_upstream_never_overrides_environment(monkeypatch):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test/environment")
     monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
-    monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {"upstream_url": "bad"})
+    monkeypatch.setattr(
+        server.repository,
+        "get_config_overrides",
+        lambda: {"upstream_url": "https://upstream.test/persisted"},
+    )
 
     settings = server._load_settings()
 
-    assert settings.upstream_url == "https://upstream.test"
+    assert settings.upstream_url == "https://upstream.test/environment"
 
 
 def test_custom_status_codes_and_monthly_limit_are_persisted_overrides(monkeypatch):
@@ -90,8 +94,10 @@ def test_zero_limits_are_explicit_valid_values(monkeypatch):
     assert settings.monthly_call_limit == 0
     assert budget["daily_limit_validation"] == "valid"
     assert budget["monthly_usage_status"] == "exceeded"
-    assert budget["suggested_daily_limit"] == 0
-    assert "zero is valid" in budget["suggestion_explanation"].lower()
+    assert budget.get("suggested_daily_limit") == 0
+    explanation = budget.get("suggestion_explanation")
+    assert explanation is not None
+    assert "zero is valid" in explanation.lower()
 
 
 def test_monthly_budget_reports_consistency_and_remaining_suggestion():
@@ -107,7 +113,7 @@ def test_monthly_budget_reports_consistency_and_remaining_suggestion():
     assert budget["remaining"] == 80
     assert budget["monthly_budget_consistency"] == "exceeds_monthly_budget"
     assert budget["monthly_usage_status"] == "within_budget"
-    assert budget["suggested_daily_limit"] == 3
+    assert budget.get("suggested_daily_limit") == 3
 
 
 def test_monthly_usage_warning_is_independent_from_daily_consistency():
@@ -121,8 +127,8 @@ def test_monthly_usage_warning_is_independent_from_daily_consistency():
 
     assert budget["monthly_budget_consistency"] == "consistent"
     assert budget["monthly_usage_status"] == "exceeded"
-    assert budget["warning"]
-    assert budget["suggested_daily_limit"] == 3
+    assert budget.get("warning")
+    assert budget.get("suggested_daily_limit") == 3
 
 
 def test_monthly_budget_does_not_suggest_without_request():
@@ -168,18 +174,19 @@ def test_upstream_allowlist_defaults_to_environment_host(monkeypatch):
     settings = server._load_settings()
 
     assert settings.upstream_allowlist == ("upstream.test",)
-    with pytest.raises(ValueError):
-        server._serialize_runtime_override("upstream_url", "https://attacker.test", settings)
-    assert server._serialize_runtime_override("upstream_url", "https://upstream.test/other", settings) == "https://upstream.test/other"
 
 
-def test_upstream_url_rejects_embedded_credentials_or_query_secrets(monkeypatch):
-    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test")
+@pytest.mark.parametrize(
+    "upstream_url",
+    [
+        "https://user:pass@upstream.test",
+        "https://upstream.test?api_key=secret",
+    ],
+)
+def test_environment_upstream_rejects_embedded_credentials_or_query_secrets(monkeypatch, upstream_url):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", upstream_url)
     monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
     monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {})
-    settings = server._load_settings()
 
-    with pytest.raises(ValueError):
-        server._serialize_runtime_override("upstream_url", "https://user:pass@upstream.test", settings)
-    with pytest.raises(ValueError):
-        server._serialize_runtime_override("upstream_url", "https://upstream.test?api_key=secret", settings)
+    with pytest.raises(SystemExit, match="invalid or not allowlisted"):
+        server._load_settings()

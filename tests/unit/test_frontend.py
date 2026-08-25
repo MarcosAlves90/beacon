@@ -55,6 +55,27 @@ def test_direct_id_selectors_used_by_app_exist_in_html():
     assert not missing, f"JavaScript references missing HTML ids: {missing}"
 
 
+def test_upstream_url_is_environment_managed():
+    html = (WEB / "index.html").read_text()
+    app_js = (WEB / "static" / "app.js").read_text()
+
+    assert re.search(r'<input id="upstream-url"[^>]*\breadonly\b', html)
+    assert 'upstream_url: $("#upstream-url").value' not in app_js
+
+
+def test_dashboard_controls_have_accessible_names_and_switch_state():
+    html = (WEB / "index.html").read_text()
+    app_js = (WEB / "static" / "app.js").read_text()
+
+    assert '<nav class="sidebar-nav" aria-label="Primary sections">' in html
+    assert '<output id="config-status" aria-live="polite"></output>' in html
+    assert html.count('role="switch" aria-checked="false"') == 2
+    assert "setSwitch(" in app_js
+    assert 'setAttribute("aria-checked"' in app_js
+    assert "Search traffic" in html
+    assert "Search commands" in html
+
+
 def test_styles_are_semantic_dark_mode_and_reduced_motion_aware():
     source = (WEB / "styles.css").read_text()
     built = (WEB / "static" / "styles.css").read_text()

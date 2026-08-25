@@ -14,7 +14,7 @@ import httpx
 from aiohttp import ClientConnectionResetError, web
 
 from . import repository
-from .context import BUDGET_GUARD_KEY, DATA_LOCK_KEY, EVENTS_KEY, HTTP_CLIENT_KEY, current_settings
+from .context import BUDGET_GUARD_KEY, DATA_LOCK_KEY, EVENTS_KEY, HTTP_CLIENT_KEY, HttpClient, current_settings
 from .settings import Settings
 from .usage import Usage, estimate_cost, extract_model, extract_usage, extract_usage_payload
 
@@ -75,6 +75,7 @@ def _parse_usage(body: bytes) -> tuple[int, int, str | None]:
 
 def _recorded_stream_status(status: int, completed: bool) -> int:
     """Legacy helper retained for API compatibility; status is never rewritten."""
+    _ = completed
     return status
 
 
@@ -154,10 +155,10 @@ def _dump_debug(ts: str, chunks: list[bytes], debug_dir: Path) -> None:
         capture.close()
 
 
-async def _record_call(request: web.Request, **fields: Any) -> None:
+async def _record_call(request: web.Request, call: repository.CallRecord) -> None:
     async with request.app[DATA_LOCK_KEY]:
-        await asyncio.to_thread(repository.insert_call, **fields)
-    event = {"type": "call.completed", "request_id": fields.get("request_id"), "outcome": fields.get("outcome"), "status": fields.get("status"), "at": fields.get("finished_at")}
+        await asyncio.to_thread(repository.insert_call, call)
+    event = {"type": "call.completed", "request_id": call.request_id, "outcome": call.outcome, "status": call.status, "at": call.finished_at}
     request.app[EVENTS_KEY].publish(event)
 
 
@@ -172,18 +173,20 @@ async def _handle(request: web.Request) -> web.StreamResponse:
         request_id = _request_id()
         await _record_call(
             request,
-            ts=ts,
-            endpoint=endpoint,
-            model=None,
-            input_tok=0,
-            output_tok=0,
-            duration_ms=0,
-            status=429,
-            request_id=request_id,
-            finished_at=ts,
-            method=request.method,
-            outcome="blocked",
-            error_type="budget_limit",
+            repository.CallRecord(
+                ts=ts,
+                endpoint=endpoint,
+                model=None,
+                input_tok=0,
+                output_tok=0,
+                duration_ms=0,
+                status=429,
+                request_id=request_id,
+                finished_at=ts,
+                method=request.method,
+                outcome="blocked",
+                error_type="budget_limit",
+            ),
         )
         _emit("request.blocked", request_id=request_id, endpoint=endpoint, reason=reason)
         return web.json_response({"error": {"type": "rate_limit_error", "message": reason}}, status=429, headers={"X-Beacon-Request-Id": request_id})
@@ -199,7 +202,7 @@ async def _handle(request: web.Request) -> web.StreamResponse:
         url = (settings.upstream_url or "") + endpoint
         headers = _forward_headers(request, settings.bearer_token or "")
         _emit("request.start", request_id=request_id, method=request.method, endpoint=endpoint, model=request_model, stream=is_stream)
-        client: httpx.AsyncClient = request.app[HTTP_CLIENT_KEY]
+        client = request.app[HTTP_CLIENT_KEY]
         if is_stream:
             return await _handle_stream(request, client, url, headers, body, ts, t0, request_id, request_model, settings)
         return await _handle_json(request, client, url, headers, body, ts, t0, request_id, request_model, settings)
@@ -210,7 +213,7 @@ async def _handle(request: web.Request) -> web.StreamResponse:
 
 async def _handle_json(
     request: web.Request,
-    client: httpx.AsyncClient,
+    client: HttpClient,
     url: str,
     headers: dict[str, str],
     body: bytes,
@@ -229,19 +232,21 @@ async def _handle_json(
         duration_ms = int((time.perf_counter() - t0) * 1000)
         await _record_call(
             request,
-            ts=ts,
-            endpoint=_upstream_rel_url(request),
-            model=request_model,
-            input_tok=0,
-            output_tok=0,
-            duration_ms=duration_ms,
-            status=502,
-            request_id=request_id,
-            finished_at=finished,
-            method=request.method,
-            outcome="transport_error",
-            error_type=exc.__class__.__name__,
-            request_bytes=len(body),
+            repository.CallRecord(
+                ts=ts,
+                endpoint=_upstream_rel_url(request),
+                model=request_model,
+                input_tok=0,
+                output_tok=0,
+                duration_ms=duration_ms,
+                status=502,
+                request_id=request_id,
+                finished_at=finished,
+                method=request.method,
+                outcome="transport_error",
+                error_type=exc.__class__.__name__,
+                request_bytes=len(body),
+            ),
         )
         _emit("request.error", request_id=request_id, method=request.method, endpoint=_upstream_rel_url(request), error=exc.__class__.__name__, duration_ms=duration_ms, stream=False)
         return web.Response(status=502, text="Upstream unavailable", headers={"X-Beacon-Request-Id": request_id})
@@ -253,23 +258,25 @@ async def _handle_json(
     cost = estimate_cost(usage, model, settings.model_pricing)
     await _record_call(
         request,
-        ts=ts,
-        endpoint=_upstream_rel_url(request),
-        model=model,
-        input_tok=usage.input_tokens,
-        cache_read_tok=usage.cache_read_tokens,
-        cache_write_tok=usage.cache_write_tokens,
-        output_tok=usage.output_tokens,
-        duration_ms=duration_ms,
-        status=response.status_code,
-        request_id=request_id,
-        finished_at=finished,
-        method=request.method,
-        outcome="completed",
-        stream=False,
-        request_bytes=len(body),
-        response_bytes=len(response.content),
-        estimated_cost=cost,
+        repository.CallRecord(
+            ts=ts,
+            endpoint=_upstream_rel_url(request),
+            model=model,
+            input_tok=usage.input_tokens,
+            cache_read_tok=usage.cache_read_tokens,
+            cache_write_tok=usage.cache_write_tokens,
+            output_tok=usage.output_tokens,
+            duration_ms=duration_ms,
+            status=response.status_code,
+            request_id=request_id,
+            finished_at=finished,
+            method=request.method,
+            outcome="completed",
+            stream=False,
+            request_bytes=len(body),
+            response_bytes=len(response.content),
+            estimated_cost=cost,
+        ),
     )
     _emit("request.finish", request_id=request_id, method=request.method, endpoint=_upstream_rel_url(request), status=response.status_code, outcome="completed", duration_ms=duration_ms, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, model=model, stream=False)
     response_headers = _response_headers(response.headers)
@@ -279,7 +286,7 @@ async def _handle_json(
 
 async def _handle_stream(
     request: web.Request,
-    client: httpx.AsyncClient,
+    client: HttpClient,
     url: str,
     headers: dict[str, str],
     body: bytes,
@@ -338,24 +345,26 @@ async def _handle_stream(
                 model = usage.model or request_model
                 await _record_call(
                     request,
-                    ts=ts,
-                    endpoint=_upstream_rel_url(request),
-                    model=model,
-                    input_tok=usage.input_tokens,
-                    cache_read_tok=usage.cache_read_tokens,
-                    cache_write_tok=usage.cache_write_tokens,
-                    output_tok=usage.output_tokens,
-                    duration_ms=duration_ms,
-                    status=status,
-                    request_id=request_id,
-                    finished_at=finished,
-                    method=request.method,
-                    outcome=outcome,
-                    error_type=error_type,
-                    stream=True,
-                    request_bytes=len(body),
-                    response_bytes=response_bytes,
-                    estimated_cost=estimate_cost(usage, model, settings.model_pricing),
+                    repository.CallRecord(
+                        ts=ts,
+                        endpoint=_upstream_rel_url(request),
+                        model=model,
+                        input_tok=usage.input_tokens,
+                        cache_read_tok=usage.cache_read_tokens,
+                        cache_write_tok=usage.cache_write_tokens,
+                        output_tok=usage.output_tokens,
+                        duration_ms=duration_ms,
+                        status=status,
+                        request_id=request_id,
+                        finished_at=finished,
+                        method=request.method,
+                        outcome=outcome,
+                        error_type=error_type,
+                        stream=True,
+                        request_bytes=len(body),
+                        response_bytes=response_bytes,
+                        estimated_cost=estimate_cost(usage, model, settings.model_pricing),
+                    ),
                 )
                 _emit("request.finish", request_id=request_id, method=request.method, endpoint=_upstream_rel_url(request), status=status, outcome=outcome, duration_ms=duration_ms, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, model=model, stream=True)
             try:
@@ -368,23 +377,23 @@ async def _handle_stream(
         duration_ms = int((time.perf_counter() - t0) * 1000)
         await _record_call(
             request,
-            ts=ts,
-            endpoint=_upstream_rel_url(request),
-            model=request_model,
-            input_tok=0,
-            output_tok=0,
-            duration_ms=duration_ms,
-            status=502,
-            request_id=request_id,
-            finished_at=finished,
-            method=request.method,
-            outcome="transport_error",
-            error_type=exc.__class__.__name__,
-            stream=True,
-            request_bytes=len(body),
+            repository.CallRecord(
+                ts=ts,
+                endpoint=_upstream_rel_url(request),
+                model=request_model,
+                input_tok=0,
+                output_tok=0,
+                duration_ms=duration_ms,
+                status=502,
+                request_id=request_id,
+                finished_at=finished,
+                method=request.method,
+                outcome="transport_error",
+                error_type=exc.__class__.__name__,
+                stream=True,
+                request_bytes=len(body),
+            ),
         )
         return web.Response(status=502, text="Upstream unavailable", headers={"X-Beacon-Request-Id": request_id})
     finally:
         capture.close()
-
-

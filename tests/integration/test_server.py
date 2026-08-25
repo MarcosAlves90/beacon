@@ -7,8 +7,10 @@ import base64
 import json
 import sqlite3
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -28,8 +30,8 @@ def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-def _settings(**kwargs) -> server.Settings:
-    defaults = dict(
+def _settings(**kwargs: Any) -> server.Settings:
+    defaults = server.Settings(
         upstream_url="http://upstream.test",
         bearer_token="upstream-secret",
         host="127.0.0.1",
@@ -41,8 +43,7 @@ def _settings(**kwargs) -> server.Settings:
         refresh_interval=1.0,
         reporting_timezone="UTC",
     )
-    defaults.update(kwargs)
-    return server.Settings(**defaults)
+    return replace(defaults, **kwargs)
 
 
 class FakeResponse:
@@ -78,7 +79,7 @@ class StreamContext:
 
 
 class FakeHttpClient:
-    def __init__(self, responses=None, stream_response=None, delay=0):
+    def __init__(self, responses=None, stream_response=None, delay: float = 0.0):
         self.responses = deque(responses or [FakeResponse()])
         self.stream_response = stream_response or FakeStreamResponse([b'data: {"usage":{"output_tokens":1}}\n'])
         self.delay = delay
@@ -118,8 +119,10 @@ def _app(settings, fake=None, factory_counter=None):
 def _insert_billable(n: int):
     for index in range(n):
         repository.insert_call(
-            f"{_today()}T{10 + index:02d}:00:00+00:00", "/v1/messages", "m", 10, 5, 100, 200,
-            request_id=f"seed-{index}", outcome="completed",
+            repository.CallRecord(
+                f"{_today()}T{10 + index:02d}:00:00+00:00", "/v1/messages", "m", 10, 5, 100, 200,
+                request_id=f"seed-{index}", outcome="completed",
+            )
         )
 
 
@@ -156,10 +159,12 @@ class TestDashboard:
     async def test_dashboard_snapshot_contains_health_latency_budgets_and_safe_calls(self, aiohttp_client):
         started_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         repository.insert_call(
-            started_at.isoformat(), "/v1/messages", "visible-model", 10, 5, 100, 200,
-            request_id="visible",
-            finished_at=(started_at + timedelta(milliseconds=100)).isoformat(),
-            method="POST",
+            repository.CallRecord(
+                started_at.isoformat(), "/v1/messages", "visible-model", 10, 5, 100, 200,
+                request_id="visible",
+                finished_at=(started_at + timedelta(milliseconds=100)).isoformat(),
+                method="POST",
+            )
         )
         app, _ = _app(_settings(no_ui=False, daily_call_limit=10, monthly_call_limit=100))
         client = await aiohttp_client(app)
@@ -178,8 +183,10 @@ class TestDashboard:
     async def test_calls_endpoint_searches_full_history_and_exposes_detail(self, aiohttp_client):
         for index in range(70):
             repository.insert_call(
-                f"{_today()}T10:{index % 60:02d}:00+00:00", f"/v1/{index}", "needle" if index == 1 else "other", 1, 1, 10, 200,
-                request_id=f"r-{index}", method="POST",
+                repository.CallRecord(
+                    f"{_today()}T10:{index % 60:02d}:00+00:00", f"/v1/{index}", "needle" if index == 1 else "other", 1, 1, 10, 200,
+                    request_id=f"r-{index}", method="POST",
+                )
             )
         app, _ = _app(_settings(no_ui=False))
         client = await aiohttp_client(app)
@@ -195,6 +202,7 @@ class TestDashboard:
         client = await aiohttp_client(app)
 
         assert (await client.put("/dashboard/api/config", json={"bearer_token": "nope"})).status == 400
+        assert (await client.put("/dashboard/api/config", json={"upstream_url": "http://other.test"})).status == 400
         response = await client.put("/dashboard/api/config", json={"debug": True})
         assert response.status == 409
         response = await client.put("/dashboard/api/config", json={"debug": True, "confirm_debug_capture": True, "daily_token_limit": 1000, "reporting_timezone": "America/Sao_Paulo"})
@@ -331,8 +339,10 @@ class TestBudgets:
 
     async def test_token_limit_blocks_once_existing_usage_reaches_limit(self, aiohttp_client):
         repository.insert_call(
-            f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 6, 4, 10, 200,
-            request_id="seed", outcome="completed",
+            repository.CallRecord(
+                f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 6, 4, 10, 200,
+                request_id="seed", outcome="completed",
+            )
         )
         app, fake = _app(_settings(daily_token_limit=10, daily_call_limit_blocking=True))
         client = await aiohttp_client(app)
@@ -354,8 +364,10 @@ class TestBudgets:
 
     async def test_monthly_estimated_cost_limit_blocks_when_reached(self, aiohttp_client):
         repository.insert_call(
-            f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 1, 1, 10, 200,
-            request_id="cost-seed", outcome="completed", estimated_cost=2.5,
+            repository.CallRecord(
+                f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 1, 1, 10, 200,
+                request_id="cost-seed", outcome="completed", estimated_cost=2.5,
+            )
         )
         app, fake = _app(_settings(monthly_cost_limit=2.5, daily_call_limit_blocking=True))
         client = await aiohttp_client(app)
@@ -411,7 +423,7 @@ class TestSecurity:
 
 class TestDataManagement:
     async def test_online_export_is_valid_sqlite(self, aiohttp_client, tmp_path):
-        repository.insert_call(f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 1, 1, 10, 200, request_id="exported")
+        repository.insert_call(repository.CallRecord(f"{_today()}T10:00:00+00:00", "/v1/messages", "m", 1, 1, 10, 200, request_id="exported"))
         app, _ = _app(_settings(no_ui=False))
         client = await aiohttp_client(app)
 
@@ -426,7 +438,7 @@ class TestDataManagement:
 
     async def test_import_replaces_database_and_reload_settings(self, aiohttp_client, tmp_path):
         backup = tmp_path / "incoming.db"
-        repository.insert_call(f"{_today()}T10:00:00+00:00", "/old", "m", 1, 1, 10, 200, request_id="incoming")
+        repository.insert_call(repository.CallRecord(f"{_today()}T10:00:00+00:00", "/old", "m", 1, 1, 10, 200, request_id="incoming"))
         repository.update_config_overrides({"daily_call_limit": "9"})
         repository.backup_to(backup)
         repository.delete_all_calls()
@@ -443,8 +455,8 @@ class TestDataManagement:
         assert app[server._SETTINGS_REF_KEY]["value"].daily_call_limit == 9
 
     async def test_retention_cleanup_and_delete_all(self, aiohttp_client):
-        repository.insert_call("2020-01-01T00:00:00+00:00", "/old", "m", 1, 1, 10, 200, request_id="old")
-        repository.insert_call(f"{_today()}T10:00:00+00:00", "/new", "m", 1, 1, 10, 200, request_id="new")
+        repository.insert_call(repository.CallRecord("2020-01-01T00:00:00+00:00", "/old", "m", 1, 1, 10, 200, request_id="old"))
+        repository.insert_call(repository.CallRecord(f"{_today()}T10:00:00+00:00", "/new", "m", 1, 1, 10, 200, request_id="new"))
         app, _ = _app(_settings(no_ui=False, retention_days=90))
         client = await aiohttp_client(app)
 
