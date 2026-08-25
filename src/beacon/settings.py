@@ -41,6 +41,7 @@ class Settings:
     alert_p95_ms: int = 10_000
     allow_remote: bool = False
     access_token: str | None = None
+    inbound_auth_required: bool | None = None
     upstream_allowlist: tuple[str, ...] = ()
 
 
@@ -377,15 +378,31 @@ def _read_upstream_environment() -> tuple[str, str, tuple[str, ...]]:
     return upstream, token, allowlist
 
 
-def _read_bind_environment() -> tuple[str, bool, str | None]:
+def _read_inbound_auth_mode(host: str, access_token: str | None) -> bool | None:
+    raw = os.getenv("BEACON_INBOUND_AUTH", "auto").strip().lower() or "auto"
+    if raw not in {"auto", "required", "disabled"}:
+        raise SystemExit("Error: BEACON_INBOUND_AUTH must be one of: auto, required, disabled")
+    required = None if raw == "auto" else raw == "required"
+    effective_required = host not in _LOOPBACK_HOSTS if required is None else required
+    if effective_required and not access_token:
+        raise SystemExit("Error: inbound authentication requires BEACON_ACCESS_TOKEN")
+    return required
+
+
+def _inbound_auth_required(settings: Settings) -> bool:
+    if settings.inbound_auth_required is not None:
+        return settings.inbound_auth_required
+    return settings.host not in _LOOPBACK_HOSTS
+
+
+def _read_bind_environment() -> tuple[str, bool, str | None, bool | None]:
     host = os.getenv("BEACON_HOST", "127.0.0.1").strip() or "127.0.0.1"
     allow_remote = _bool_env("BEACON_ALLOW_REMOTE")
     access_token = os.getenv("BEACON_ACCESS_TOKEN", "").strip() or None
     if host not in _LOOPBACK_HOSTS and not allow_remote:
         raise SystemExit("Error: non-loopback BEACON_HOST requires BEACON_ALLOW_REMOTE=true")
-    if host not in _LOOPBACK_HOSTS and not access_token:
-        raise SystemExit("Error: remote bind requires BEACON_ACCESS_TOKEN for inbound authentication")
-    return host, allow_remote, access_token
+    inbound_auth_required = _read_inbound_auth_mode(host, access_token)
+    return host, allow_remote, access_token, inbound_auth_required
 
 
 def _read_reporting_timezone() -> str:
@@ -400,7 +417,7 @@ def _load_settings(no_ui: bool = False) -> Settings:
     repository.init()
     overrides = repository.get_config_overrides()
     upstream, token, allowlist = _read_upstream_environment()
-    host, allow_remote, access_token = _read_bind_environment()
+    host, allow_remote, access_token, inbound_auth_required = _read_bind_environment()
     timezone_name = _read_reporting_timezone()
     settings = Settings(
         upstream_url=upstream,
@@ -427,6 +444,7 @@ def _load_settings(no_ui: bool = False) -> Settings:
         alert_p95_ms=_parse_limit(os.getenv("BEACON_ALERT_P95_MS"), 10_000) or 0,
         allow_remote=allow_remote,
         access_token=access_token,
+        inbound_auth_required=inbound_auth_required,
         upstream_allowlist=allowlist,
     )
     return _apply_runtime_overrides(settings, overrides)

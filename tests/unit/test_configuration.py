@@ -176,6 +176,45 @@ def test_upstream_allowlist_defaults_to_environment_host(monkeypatch):
     assert settings.upstream_allowlist == ("upstream.test",)
 
 
+def test_non_loopback_bind_can_explicitly_disable_inbound_auth_for_loopback_published_container(monkeypatch):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test")
+    monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
+    monkeypatch.setenv("BEACON_HOST", "0.0.0.0")
+    monkeypatch.setenv("BEACON_ALLOW_REMOTE", "true")
+    monkeypatch.setenv("BEACON_INBOUND_AUTH", "disabled")
+    monkeypatch.delenv("BEACON_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {})
+
+    settings = server._load_settings()
+
+    assert settings.host == "0.0.0.0"
+    assert settings.access_token is None
+    assert settings.inbound_auth_required is False
+
+
+def test_non_loopback_bind_requires_access_token_by_default(monkeypatch):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test")
+    monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
+    monkeypatch.setenv("BEACON_HOST", "0.0.0.0")
+    monkeypatch.setenv("BEACON_ALLOW_REMOTE", "true")
+    monkeypatch.delenv("BEACON_INBOUND_AUTH", raising=False)
+    monkeypatch.delenv("BEACON_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {})
+
+    with pytest.raises(SystemExit, match="inbound authentication requires BEACON_ACCESS_TOKEN"):
+        server._load_settings()
+
+
+def test_invalid_inbound_auth_mode_is_rejected(monkeypatch):
+    monkeypatch.setenv("BEACON_UPSTREAM_URL", "https://upstream.test")
+    monkeypatch.setenv("BEACON_BEARER_TOKEN", "secret-token")
+    monkeypatch.setenv("BEACON_INBOUND_AUTH", "sometimes")
+    monkeypatch.setattr(server.repository, "get_config_overrides", lambda: {})
+
+    with pytest.raises(SystemExit, match="BEACON_INBOUND_AUTH must be one of"):
+        server._load_settings()
+
+
 @pytest.mark.parametrize(
     "upstream_url",
     [

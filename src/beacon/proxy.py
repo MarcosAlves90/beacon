@@ -20,7 +20,8 @@ from .usage import Usage, estimate_cost, extract_model, extract_usage, extract_u
 
 _HOP_BY_HOP = {
     "host", "content-length", "transfer-encoding", "connection", "keep-alive",
-    "proxy-connection", "authorization",
+    "proxy-connection", "proxy-authenticate", "proxy-authorization", "te",
+    "trailer", "upgrade", "authorization", "x-api-key",
 }
 _BEACON_PATH_PREFIX = "/beacon/"
 
@@ -36,17 +37,28 @@ def _request_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _connection_tokens(headers: Any) -> set[str]:
+    raw = headers.get("Connection", "")
+    return {token.strip().lower() for token in raw.split(",") if token.strip()}
+
+
 def _forward_headers(request: web.Request, bearer_token: str) -> dict[str, str]:
-    headers = {key: value for key, value in request.headers.items() if key.lower() not in _HOP_BY_HOP}
+    blocked = _HOP_BY_HOP | _connection_tokens(request.headers)
+    headers = {key: value for key, value in request.headers.items() if key.lower() not in blocked}
     headers["Authorization"] = f"Bearer {bearer_token}"
     return headers
 
 
 def _response_headers(headers: httpx.Headers | dict[str, str]) -> dict[str, str]:
+    blocked = {
+        "content-length", "transfer-encoding", "connection", "keep-alive",
+        "proxy-connection", "proxy-authenticate", "proxy-authorization", "te",
+        "trailer", "upgrade", "content-encoding",
+    } | _connection_tokens(headers)
     return {
         key: value
         for key, value in headers.items()
-        if key.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "content-encoding"}
+        if key.lower() not in blocked
     }
 
 

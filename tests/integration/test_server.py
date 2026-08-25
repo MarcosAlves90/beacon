@@ -236,6 +236,48 @@ class TestDashboard:
 
 
 class TestProxy:
+    async def test_hop_by_hop_and_connection_nominated_headers_are_not_forwarded(self, aiohttp_client):
+        app, fake = _app(_settings())
+        client = await aiohttp_client(app)
+
+        response = await client.post(
+            "/beacon/v1/messages",
+            json={"model": "m"},
+            headers={
+                "Connection": "X-Client-Only",
+                "X-Client-Only": "must-not-forward",
+                "Proxy-Authorization": "Basic c2VjcmV0",
+                "TE": "trailers",
+                "X-Trace": "keep-me",
+            },
+        )
+
+        assert response.status == 200
+        forwarded = {key.lower(): value for key, value in fake.requests[0][2]["headers"].items()}
+        assert "x-client-only" not in forwarded
+        assert "proxy-authorization" not in forwarded
+        assert "te" not in forwarded
+        assert forwarded["x-trace"] == "keep-me"
+
+    async def test_upstream_hop_by_hop_headers_are_not_returned_to_client(self, aiohttp_client):
+        fake = FakeHttpClient([
+            FakeResponse(headers={
+                "Content-Type": "application/json",
+                "Connection": "X-Upstream-Only",
+                "X-Upstream-Only": "must-not-return",
+                "Proxy-Authenticate": 'Basic realm="upstream"',
+            })
+        ])
+        app, _ = _app(_settings(), fake)
+        client = await aiohttp_client(app)
+
+        response = await client.post("/beacon/v1/messages", json={"model": "m"})
+
+        assert response.status == 200
+        returned = {key.lower(): value for key, value in response.headers.items()}
+        assert "x-upstream-only" not in returned
+        assert "proxy-authenticate" not in returned
+
     async def test_persistent_http_client_is_created_once_and_reused(self, aiohttp_client):
         created = []
         fake = FakeHttpClient([FakeResponse(), FakeResponse()])
@@ -387,6 +429,25 @@ class TestBudgets:
 
 
 class TestSecurity:
+    async def test_loopback_trusted_proxy_ignores_client_credentials_and_uses_upstream_token(self, aiohttp_client):
+        settings = _settings(host="0.0.0.0", allow_remote=True, inbound_auth_required=False)
+        app, fake = _app(settings)
+        client = await aiohttp_client(app)
+
+        response = await client.post(
+            "/beacon/v1/messages",
+            json={"model": "m"},
+            headers={
+                "Authorization": "Bearer claude-client-token",
+                "x-api-key": "claude-client-key",
+            },
+        )
+
+        assert response.status == 200
+        forwarded = fake.requests[0][2]["headers"]
+        assert forwarded["Authorization"] == "Bearer upstream-secret"
+        assert all(key.lower() != "x-api-key" for key in forwarded)
+
     async def test_remote_bind_requires_inbound_authentication(self, aiohttp_client):
         settings = _settings(host="0.0.0.0", allow_remote=True, access_token="local-secret", no_ui=False)
         app, _ = _app(settings)
@@ -400,6 +461,24 @@ class TestSecurity:
         assert unauthorized.status == 401
         assert authorized.status == 200
         assert health.status == 200
+
+    async def test_dashboard_reports_effective_inbound_authentication_mode(self, aiohttp_client):
+        settings = _settings(
+            host="0.0.0.0",
+            allow_remote=True,
+            access_token="configured-but-disabled",
+            inbound_auth_required=False,
+            no_ui=False,
+        )
+        app, _ = _app(settings)
+        client = await aiohttp_client(app)
+
+        response = await client.get("/dashboard/api/config")
+        body = await response.json()
+
+        assert response.status == 200
+        assert body["settings"]["remote_access"] is True
+        assert body["settings"]["inbound_authentication"] is False
 
     async def test_loopback_bind_rejects_foreign_host_header(self, aiohttp_client):
         app, _ = _app(_settings(no_ui=False))

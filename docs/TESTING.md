@@ -61,6 +61,8 @@ The suite covers:
 - daily/monthly call and token budgets
 - monthly estimated-cost blocking
 - local/non-loopback security behavior and administrative origin checks
+- explicit local-container versus remote inbound-auth trust boundaries
+- removal of client `Authorization`/`x-api-key` credentials before authoritative upstream bearer injection
 - health/readiness endpoints
 - Cupertino dashboard/static asset delivery and security headers
 - configuration validation/history/restore and secret exclusion

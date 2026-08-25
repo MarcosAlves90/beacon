@@ -7,17 +7,19 @@ Beacon is a single-process, local-first control plane around one compatible HTTP
 ## Security invariants
 
 1. `BEACON_BEARER_TOKEN` is never persisted, logged, returned by dashboard APIs, or shown in UI state.
-2. A non-loopback listener requires explicit opt-in and inbound authentication.
+2. A non-loopback process bind requires explicit opt-in. Inbound authentication defaults to required for non-loopback binds and may be explicitly disabled only when another trusted ingress boundary, such as the loopback-only Docker publication, owns reachability.
 3. Runtime upstream changes can be constrained by `BEACON_UPSTREAM_ALLOWLIST`.
 4. Dashboard state changes reject a foreign browser `Origin`.
 5. Debug capture is opt-in because it stores raw stream bytes.
 6. Normal traffic persistence contains metadata, not prompt/response bodies.
+7. Client `Authorization` and `x-api-key` values are not upstream credentials: `/beacon/*` strips them and injects the environment-only `BEACON_BEARER_TOKEN` as the upstream bearer credential.
+8. Hop-by-hop headers, including names nominated dynamically by `Connection`, do not cross the proxy boundary in either direction.
 
 ## Request flow
 
 ```text
 request
-  -> security middleware
+  -> inbound security middleware when required by the ingress trust boundary
   -> /beacon prefix gate
   -> atomic budget reservation
   -> read body and extract safe model metadata

@@ -2,6 +2,22 @@
 
 All notable changes to Beacon are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- Loopback-published Docker traffic no longer fails with HTTP 401 merely because Beacon binds `0.0.0.0` inside the container.
+
+### Security
+
+- Added an explicit inbound-authentication mode with a secure `auto` default: non-loopback binds require `BEACON_ACCESS_TOKEN` unless a trusted ingress boundary explicitly disables inbound auth.
+- `/beacon/*` now strips both client `Authorization` and `x-api-key` credentials before injecting the environment-authoritative upstream bearer token.
+- Request and response forwarding now removes the standard hop-by-hop header set plus headers nominated by `Connection`, preventing proxy-only metadata from leaking across hops.
+
+### Changed
+
+- Docker Compose now models its loopback-only host publication explicitly and does not require a redundant local inbound token by default.
+
 ## [3.0.0] - 2026-07-31
 
 ### Added

@@ -27,6 +27,7 @@ from .settings import (
     _RUNTIME_CONFIG_KEYS,
     _apply_runtime_overrides,
     _environment_runtime_settings,
+    _inbound_auth_required,
     _serialize_runtime_override,
 )
 
@@ -317,7 +318,7 @@ def _runtime_config_json(settings: Settings, overrides: dict[str, str]) -> dict[
         "alert_error_rate_threshold": settings.alert_error_rate_threshold,
         "alert_p95_ms": settings.alert_p95_ms,
         "remote_access": settings.host not in _LOOPBACK_HOSTS,
-        "inbound_authentication": bool(settings.access_token),
+        "inbound_authentication": _inbound_auth_required(settings),
         "upstream_allowlist": list(settings.upstream_allowlist),
     }
 

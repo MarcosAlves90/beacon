@@ -89,6 +89,9 @@ Required locally:
 | `BEACON_HOST` | `127.0.0.1` | Bind address |
 | `BEACON_PORT` | `9099` | Port |
 | `BEACON_DB_PATH` | `beacon.db` | SQLite database path |
+| `BEACON_ALLOW_REMOTE` | `false` | Required opt-in for a non-loopback process bind |
+| `BEACON_INBOUND_AUTH` | `auto` | `auto`, `required`, or `disabled`; `auto` requires auth for non-loopback binds |
+| `BEACON_ACCESS_TOKEN` | — | Inbound secret when authentication is required; never used upstream |
 
 Runtime/usage controls:
 
@@ -134,24 +137,33 @@ Estimated cost is advisory metadata, not provider billing data.
 
 ## Security model
 
-Beacon is local-first.
+Beacon is local-first. Inbound authentication and upstream authentication are separate trust boundaries.
 
 A loopback bind validates the incoming `Host` header. Administrative writes reject foreign `Origin` values.
 
-A non-loopback bind is rejected unless both conditions are true:
+A non-loopback process bind requires explicit opt-in:
 
 ```env
 BEACON_ALLOW_REMOTE=true
+```
+
+`BEACON_INBOUND_AUTH=auto` is the secure default: loopback binds do not require an inbound token and non-loopback binds do. A remotely exposed Beacon should use:
+
+```env
+BEACON_ALLOW_REMOTE=true
+BEACON_INBOUND_AUTH=required
 BEACON_ACCESS_TOKEN=<strong-random-secret>
 ```
 
-Non-loopback traffic then requires either:
+Authenticated inbound traffic accepts either:
 
 ```http
 Authorization: Bearer <BEACON_ACCESS_TOKEN>
 ```
 
 or HTTP Basic authentication with username `beacon` and the access token as password. `/healthz` and `/readyz` remain unauthenticated for runtime health checks.
+
+For `/beacon/*`, client-supplied upstream credentials are never authoritative. Beacon removes incoming `Authorization` and `x-api-key` headers and sends `Authorization: Bearer <BEACON_BEARER_TOKEN>` to the configured upstream. In remote mode, `BEACON_ACCESS_TOKEN` authenticates only the client-to-Beacon hop and is never forwarded upstream.
 
 `BEACON_UPSTREAM_ALLOWLIST` restricts the upstream host accepted from `BEACON_UPSTREAM_URL` at startup. When it is blank, Beacon defaults the allowlist to that URL's hostname. The upstream URL is environment-authoritative and cannot be changed through runtime configuration. This reduces the risk of redirecting the environment-only upstream bearer token to an unintended host.
 
@@ -192,12 +204,7 @@ docker volume create beacon_data
 cp .env.example .env
 ```
 
-Set the upstream values and generate an inbound secret because the process must bind `0.0.0.0` inside the container:
-
-```bash
-openssl rand -hex 24
-# Put the result in BEACON_ACCESS_TOKEN in .env.
-```
+Set `BEACON_UPSTREAM_URL` and `BEACON_BEARER_TOKEN` in `.env`.
 
 Then:
 
@@ -206,7 +213,11 @@ docker compose up --build -d
 docker compose logs -f beacon
 ```
 
-The published host port remains loopback-only. The container runs as a non-root user, drops Linux capabilities, enables `no-new-privileges`, uses a read-only root filesystem, and writes only to `/app/data` plus a temporary `/tmp` filesystem.
+The Compose file binds the process to `0.0.0.0` inside the container but publishes the host port only on `127.0.0.1`. It therefore sets `BEACON_INBOUND_AUTH=disabled`, so Claude or another local client may send its own placeholder `Authorization`/`x-api-key` values without being rejected; Beacon strips them before forwarding and injects the authoritative `BEACON_BEARER_TOKEN`.
+
+Do not keep that mode if the host port is changed to a remote/public bind or if untrusted workloads share the container network. Before remote exposure, set `BEACON_INBOUND_AUTH=required`, configure a strong `BEACON_ACCESS_TOKEN`, and then change the publication deliberately.
+
+The container runs as a non-root user, drops Linux capabilities, enables `no-new-privileges`, uses a read-only root filesystem, and writes only to `/app/data` plus a temporary `/tmp` filesystem.
 
 ## Architecture
 

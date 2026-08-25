@@ -12,7 +12,11 @@ services:
       BEACON_DB_PATH: /app/data/beacon.db
       BEACON_DEBUG_DIR: /app/data/beacon-debug
       BEACON_ALLOW_REMOTE: "true"
-      BEACON_ACCESS_TOKEN: ${BEACON_ACCESS_TOKEN:?set BEACON_ACCESS_TOKEN in .env}
+      # Safe because the host publication below is loopback-only. If this
+      # service is exposed remotely, set BEACON_INBOUND_AUTH=required and
+      # BEACON_ACCESS_TOKEN to a strong secret.
+      BEACON_INBOUND_AUTH: ${BEACON_INBOUND_AUTH:-disabled}
+      BEACON_ACCESS_TOKEN: ${BEACON_ACCESS_TOKEN:-}
     ports:
       - "127.0.0.1:${BEACON_PORT:-9099}:9099"
     volumes:

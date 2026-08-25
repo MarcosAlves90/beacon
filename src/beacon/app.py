@@ -44,7 +44,7 @@ from .dashboard import (
 )
 from .events import EventBus
 from .proxy import _handle
-from .settings import Settings, _LOOPBACK_HOSTS
+from .settings import Settings, _LOOPBACK_HOSTS, _inbound_auth_required
 
 _WEB_DIR = Path(__file__).with_name("web")
 
@@ -81,7 +81,7 @@ def _authorized(request: web.Request, secret: str) -> bool:
 @web.middleware
 async def _security_middleware(request: web.Request, handler):
     settings = current_settings(request)
-    if settings.host not in _LOOPBACK_HOSTS and request.path not in {"/healthz", "/readyz"}:
+    if _inbound_auth_required(settings) and request.path not in {"/healthz", "/readyz"}:
         if not settings.access_token or not _authorized(request, settings.access_token):
             raise web.HTTPUnauthorized(
                 headers={"WWW-Authenticate": 'Basic realm="Beacon"'},
